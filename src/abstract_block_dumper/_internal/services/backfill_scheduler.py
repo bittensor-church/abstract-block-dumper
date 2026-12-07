@@ -15,6 +15,7 @@ import structlog
 
 import abstract_block_dumper._internal.dal.django_dal as abd_dal
 import abstract_block_dumper._internal.services.utils as abd_utils
+from abstract_block_dumper._internal.dal.db_connections import close_stale_connections
 from abstract_block_dumper._internal.services.block_processor import BaseBlockProcessor, block_processor_factory
 from abstract_block_dumper._internal.services.block_source import LATEST_BLOCK_SOURCE
 from abstract_block_dumper._internal.services.metrics import (
@@ -273,6 +274,7 @@ class BackfillScheduler:
                     break
 
                 try:
+                    close_stale_connections()
                     # Backfill measures itself against the latest head: `_current_head_cache`
                     # is read from `subtensor.block`.
                     source = LATEST_BLOCK_SOURCE.name

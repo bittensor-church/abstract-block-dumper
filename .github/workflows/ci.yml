@@ -64,3 +64,8 @@ jobs:
         env:
           DJANGO_VERSION: ${{ matrix.django-version }}
           BLOCK_DUMPER_TEST_RABBITMQ_URL: amqp://guest:guest@localhost:5672//
+      - name: Run PostgreSQL tests
+        run: nox -vs test -- tests/postgres
+        env:
+          DJANGO_VERSION: ${{ matrix.django-version }}
+          BLOCK_DUMPER_TEST_POSTGRES_URL: postgres://block_dumper:block_dumper123@localhost:5434/block_dumper

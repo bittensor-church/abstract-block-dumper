@@ -5,6 +5,7 @@ import structlog
 from django.conf import settings
 
 import abstract_block_dumper._internal.dal.django_dal as abd_dal
+from abstract_block_dumper._internal.dal.db_connections import close_stale_connections
 from abstract_block_dumper._internal.dal.memory_registry import RegistryItem
 from abstract_block_dumper._internal.providers.bittensor_client import (
     DEFAULT_RPC_TIMEOUT_SECONDS,
@@ -114,6 +115,7 @@ class TaskScheduler:
 
         while self.is_running:
             try:
+                close_stale_connections()
                 for block_source, registry_items in task_groups.items():
                     self._poll_block_source(block_source, registry_items)
 
