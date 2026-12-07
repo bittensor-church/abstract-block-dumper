@@ -10,3 +10,19 @@ services:
       interval: 5s
       timeout: 5s
       retries: 20
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: block_dumper
+      POSTGRES_PASSWORD: block_dumper123
+      POSTGRES_DB: block_dumper
+    ports:
+      - "5434:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "block_dumper", "-d", "block_dumper"]
+      interval: 5s
+      timeout: 5s
+      retries: 20

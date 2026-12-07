@@ -125,6 +125,13 @@ This command will:
 - Start polling the blockchain for new blocks
 - Schedule tasks based on your lambda conditions
 
+Before every poll the scheduler closes the database connections that broke or outlived
+`CONN_MAX_AGE`, as Django does around every request and Celery around every task, so it carries
+on after a database restart instead of failing every query until it is restarted. With the
+default `CONN_MAX_AGE = 0` that is a new connection on every poll. With persistent connections,
+set `CONN_HEALTH_CHECKS = True` as well: without it the first poll after a restart still fails
+on the dropped connection and only the next one reconnects.
+
 ### 4. Start Celery Workers
 In separate terminals, start Celery workers to execute tasks:
 ```bash
@@ -441,6 +448,9 @@ present in the database. Blocks older than ~300 from the current head are automa
 fetched via the archive network.
 
 The historical command honors each task's `backfill_queue` annotation.
+
+Like the live scheduler, it closes broken and expired database connections before every block,
+so a database restart costs it no more than the block it was processing.
 
 ### 3. Recovering stuck task attempts
 
@@ -898,6 +908,14 @@ points at a running broker. Start the one from `docker-compose.yml` and run the 
 ```
 docker compose up -d --wait
 BLOCK_DUMPER_TEST_RABBITMQ_URL=amqp://guest:guest@localhost:5672// nox -t check
+```
+
+The database restart tests (`tests/postgres`) are skipped unless `BLOCK_DUMPER_TEST_POSTGRES_URL`
+points at a PostgreSQL server. The variable makes that server the test database of the whole run,
+so run the directory on its own, against the server from `docker-compose.yml`:
+```
+docker compose up -d --wait
+BLOCK_DUMPER_TEST_POSTGRES_URL=postgres://block_dumper:block_dumper123@localhost:5434/block_dumper nox -s test -- tests/postgres
 ```
 
 If you wish to install dependencies into `.venv` so your IDE can pick them up, you can do so using:

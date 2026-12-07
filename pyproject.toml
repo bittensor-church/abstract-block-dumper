@@ -54,6 +54,7 @@ version-file = "src/abstract_block_dumper/_version.py"
 test = [
     "factory-boy",
     "freezegun",
+    "psycopg[binary]",
     "pytest",
     "pytest-asyncio",
     "pytest-django",
