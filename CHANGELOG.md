@@ -9,6 +9,13 @@ upcoming release can be found in [changelog.d](changelog.d).
 
 <!-- towncrier release notes start -->
 
+## [0.2.1](https://github.com/bactensor/abstract-block-dumper/releases/tag/v0.2.1) - 2026-12-07
+
+### Fixed
+
+- `block_tasks_v1` and `backfill_blocks_v1` now reconnect after the database drops their connection, e.g. on a PostgreSQL restart; previously every later query failed with `the connection is closed` until the process was restarted by hand, and `backfill_blocks_v1` skipped every remaining block. Before every poll (and every backfilled block) they close the connections that broke or outlived `CONN_MAX_AGE`, so with the default `CONN_MAX_AGE = 0` the scheduler opens a new connection on every poll.
+
+
 ## [0.2.0](https://github.com/bactensor/abstract-block-dumper/releases/tag/v0.2.0) - 2026-11-06
 
 ### Added
