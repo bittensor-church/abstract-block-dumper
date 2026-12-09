@@ -1,0 +1,1 @@
+Retried tasks now use the archive network when they need it. Whether to use it was decided once, when the task was first sent out, and that decision was not saved anywhere. Retries therefore fell back to the regular network and kept asking a node that no longer had the old block, failing the same way every time. The choice is now made when the task actually runs.
