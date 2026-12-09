@@ -615,7 +615,6 @@ CELERY_RESULT_BACKEND = "redis://localhost:6379/0"
 BITTENSOR_NETWORK = "finney"  # Options: 'finney', 'local', 'test', 'devnet', 'archive'
 BLOCK_DUMPER_START_FROM_BLOCK = "current"  # Options: None, 'current', or int
 BLOCK_DUMPER_POLL_INTERVAL = 1  # seconds between polling for new blocks
-BLOCK_DUMPER_RPC_TIMEOUT = 30.0  # seconds before a stalled chain read is abandoned
 BLOCK_DUMPER_LOOKBACK_ENABLED = True  # honor per-task backfilling_lookback (default True)
 BLOCK_TASK_FAST_RETRY_ATTEMPTS = 2
 BLOCK_TASK_FAST_RETRY_DELAY_SECONDS = 5
@@ -671,19 +670,6 @@ BLOCK_DUMPER_POLL_INTERVAL = 5
 > - Lower values (1-2s): Near real-time processing, higher CPU/network usage
 > - Higher values (10-60s): Reduced load but delayed processing
 > - Very low values (<1s): May cause rate limiting
-
----
-
-### `BLOCK_DUMPER_RPC_TIMEOUT`
-- **Type:** `float`
-- **Default:** `30.0`
-- **Description:** Seconds a raw RPC chain read (used for the finalized head) may take before it is abandoned and its connection dropped, so the next poll reconnects. The scheduler reads every chain head from a single thread, so without this bound a node that accepts a request and never answers would stall the other heads too.
-
-```python
-BLOCK_DUMPER_RPC_TIMEOUT = 30.0
-```
-
-> Set it above your node's slowest healthy response time; a value below that turns normal slowness into repeated reconnects.
 
 ---
 

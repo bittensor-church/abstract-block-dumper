@@ -8,7 +8,6 @@ import abstract_block_dumper._internal.dal.django_dal as abd_dal
 from abstract_block_dumper._internal.dal.db_connections import close_stale_connections
 from abstract_block_dumper._internal.dal.memory_registry import RegistryItem
 from abstract_block_dumper._internal.providers.bittensor_client import (
-    DEFAULT_RPC_TIMEOUT_SECONDS,
     BittensorConnectionClient,
 )
 from abstract_block_dumper._internal.services.block_processor import BaseBlockProcessor, block_processor_factory
@@ -157,8 +156,10 @@ class TaskScheduler:
         Advance one chain head by a single poll.
 
         Failures stay inside the head that caused them: a head whose read or processing
-        raises loses only its own turn, so an unhealthy one (eg. a stalled finalized RPC)
-        cannot starve the heads that are still healthy.
+        raises loses only its own turn, so an unhealthy one (eg. one whose blocks fail to
+        process) cannot starve the heads that are still healthy. A read that stalls is not
+        covered: it blocks this thread, and every head with it, until the SDK answers or
+        gives up.
         """
         if not self._ensure_starting_block(block_source, registry_items):
             return
@@ -324,10 +325,7 @@ def task_scheduler_factory(network: str | None = None) -> TaskScheduler:
     """
     if network is None:
         network = getattr(settings, "BITTENSOR_NETWORK", "finney")
-    bittensor_client = BittensorConnectionClient(
-        network=network,
-        rpc_timeout=getattr(settings, "BLOCK_DUMPER_RPC_TIMEOUT", DEFAULT_RPC_TIMEOUT_SECONDS),
-    )
+    bittensor_client = BittensorConnectionClient(network=network)
     state_resolver = DefaultBlockStateResolver(bittensor_client=bittensor_client)
     block_processor = block_processor_factory()
     stale_task_timeout, stale_task_sweep_interval, stale_task_batch_size = stale_task_settings()
