@@ -613,6 +613,7 @@ CELERY_RESULT_BACKEND = "redis://localhost:6379/0"
 
 # Abstract Block Dumper specific settings
 BITTENSOR_NETWORK = "finney"  # Options: 'finney', 'local', 'test', 'devnet', 'archive'
+BITTENSOR_FALLBACK_ENDPOINTS = None  # list of ws(s):// endpoints of the same chain, or None
 BLOCK_DUMPER_START_FROM_BLOCK = "current"  # Options: None, 'current', or int
 BLOCK_DUMPER_POLL_INTERVAL = 1  # seconds between polling for new blocks
 BLOCK_DUMPER_LOOKBACK_ENABLED = True  # honor per-task backfilling_lookback (default True)
@@ -633,6 +634,18 @@ BLOCK_TASK_MAX_RETRY_DELAY_MINUTES = 1440  # maximum retry delay (24 hours)
 
 ```python
 BITTENSOR_NETWORK = "finney"
+```
+
+---
+
+### `BITTENSOR_FALLBACK_ENDPOINTS`
+- **Type:** `list[str] | None`
+- **Default:** `None`
+- **Description:** `ws://` / `wss://` endpoints of the `BITTENSOR_NETWORK` chain that the live scheduler (`block_tasks_v1`) switches to, in order, when its endpoint refuses the connection or stops answering. `None` leaves the list to the bittensor SDK: public endpoints for `finney`, none for a raw endpoint URL. An empty list keeps the scheduler on `BITTENSOR_NETWORK` alone. `backfill_blocks_v1` ignores this setting.
+
+```python
+BITTENSOR_NETWORK = "wss://node-one.example:443"
+BITTENSOR_FALLBACK_ENDPOINTS = ["wss://node-two.example:443", "wss://node-three.example:443"]
 ```
 
 ---

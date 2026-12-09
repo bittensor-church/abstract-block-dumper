@@ -9,15 +9,19 @@ from django.conf import settings
 logger = structlog.get_logger(__name__)
 
 
-def get_bittensor_client(network: str = "finney") -> bt.Subtensor:
+def get_bittensor_client(network: str = "finney", fallback_endpoints: list[str] | None = None) -> bt.Subtensor:
     """
-    Get a cached bittensor client.
+    Create a bittensor client for `network`.
 
-    The client is cached indefinitely since network configuration
-    doesn't change during runtime.
+    Args:
+        network: Bittensor network name or a `ws://` / `wss://` endpoint.
+        fallback_endpoints: Endpoints of the same chain the client switches to when `network`
+            cannot be reached. None leaves the choice to the SDK, which uses public endpoints for
+            known network names and none for a raw endpoint.
+
     """
     logger.info("Creating new bittensor client for network", network=network)
-    return bt.Subtensor(network=network)
+    return bt.Subtensor(network=network, fallback_endpoints=fallback_endpoints)
 
 
 def get_current_celery_task_id() -> str:

@@ -26,8 +26,9 @@ class BittensorConnectionClient:
             block = client.subtensor.block
     """
 
-    def __init__(self, network: str) -> None:
+    def __init__(self, network: str, fallback_endpoints: list[str] | None = None) -> None:
         self.network = network
+        self.fallback_endpoints = fallback_endpoints
         self._subtensor: bt.Subtensor | None = None
         self._archive_subtensor: bt.Subtensor | None = None
         self._current_block_cache: int | None = None
@@ -81,7 +82,7 @@ class BittensorConnectionClient:
     def subtensor(self) -> bt.Subtensor:
         """Get the regular subtensor connection, creating it if needed."""
         if self._subtensor is None:
-            self._subtensor = abd_utils.get_bittensor_client(self.network)
+            self._subtensor = abd_utils.get_bittensor_client(self.network, self.fallback_endpoints)
         return self._subtensor
 
     @subtensor.setter
