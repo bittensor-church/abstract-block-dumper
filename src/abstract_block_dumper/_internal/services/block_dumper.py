@@ -49,7 +49,8 @@ class BlockDumper:
         Args:
             celery_app: The app tasks are registered on and whose config gets the queues.
             block_time_seconds: Average seconds between blocks, used to turn a queue's
-                `RetryPolicy.give_up_after_blocks` into a deadline in time.
+                `RetryPolicy.give_up_after_blocks` into a deadline in time and to work out
+                when a block gets too old for a regular node.
 
         """
         if not is_positive_number(block_time_seconds):

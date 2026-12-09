@@ -8,6 +8,7 @@ from django.utils import timezone
 import abstract_block_dumper._internal.dal.attempt_transitions as transitions
 from abstract_block_dumper._internal.dal.dumper_registry import dumper_registry
 from abstract_block_dumper._internal.dal.memory_registry import RegistryItem
+from abstract_block_dumper._internal.services.archive_network import record_archive_switch
 from abstract_block_dumper._internal.services.metrics import (
     increment_archive_network_usage,
     increment_tasks_submitted,
@@ -38,8 +39,9 @@ class QueueExecutor:
         queue. An existing attempt keeps the policy it was first submitted under, if that
         still exists, whichever queue this submission names. `head_block`, the chain head the
         submission is made against, sets the give-up deadline of a queue with
-        `give_up_after_blocks`; an attempt already past it is given up instead of sent.
-        Returns whether a message was sent.
+        `give_up_after_blocks`; an attempt already past it is given up instead of sent. From
+        it the attempt also records when its block needs the archive network. Returns whether
+        a message was sent.
         """
         task_attempt, created = transitions.create_or_reopen(block_number, registry_item.executable_path, args)
         if not created and task_attempt.status != TaskAttempt.Status.PENDING:
@@ -61,6 +63,13 @@ class QueueExecutor:
         # by a different process — can be re-dispatched to the same queue, and stamp
         # the row as dispatched now.
         transitions.record_dispatch(task_attempt, policy.name, dispatch_queue=policy.name)
+        record_archive_switch(
+            task_attempt.id,
+            block_number,
+            registry_item.block_time_seconds,
+            use_archive=use_archive,
+            head_block=head_block,
+        )
 
         task_kwargs = {
             "block_number": block_number,
@@ -113,8 +122,8 @@ class QueueExecutor:
         Send the retry of a FAILED attempt, due at its `next_retry_at`.
 
         The retry goes to the queue `redispatch_queue` picks. It carries the archive hint when
-        `use_archive` asks for it; the worker running the retry checks the block against the
-        chain head again. Returns False, and sends nothing, when the attempt has no retry time,
+        `use_archive` asks for it; the worker running the retry also checks the time recorded
+        on the attempt. Returns False, and sends nothing, when the attempt has no retry time,
         is no longer FAILED or was given up.
         """
         if not task_attempt.next_retry_at:

@@ -29,7 +29,8 @@ class RegistryItem:
     celery_kwargs: dict[str, Any] = field(default_factory=dict)
     # Set for `BlockDumper` tasks only; live submissions then go to this queue.
     live_queue: Queue | None = None
-    # Seconds per block, to turn a queue's `give_up_after_blocks` into a deadline.
+    # Seconds per block, to turn a queue's `give_up_after_blocks` into a deadline and to work
+    # out when a block gets too old for a regular node.
     block_time_seconds: float = 12
 
     def match_condition(self, block_number: int, **kwargs: dict[str, Any]) -> bool:

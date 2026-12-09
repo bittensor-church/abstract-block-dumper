@@ -49,6 +49,9 @@ class TaskAttempt(models.Model):
     next_retry_at = models.DateTimeField(null=True, blank=True)
     # Deadline from the queue's `give_up_after_blocks`, on the database clock.
     give_up_at = models.DateTimeField(null=True, blank=True)
+    # When the block gets too old for a regular node, on the database clock; worked out from
+    # the chain head known when the attempt was sent. NULL when no head was known then.
+    archive_after = models.DateTimeField(null=True, blank=True)
     # Why a FAILED attempt is never retried again; NULL while it may still be.
     give_up_reason = models.CharField(max_length=20, choices=GiveUpReason.choices, null=True, blank=True)
 

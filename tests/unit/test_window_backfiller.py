@@ -48,7 +48,7 @@ def test_submit_block_executes_recent_block_without_archive():
     submitted = wb.submit_block(item, 700, {}, executed_blocks=set(), head_block=700 + ARCHIVE_BLOCK_THRESHOLD)
 
     assert submitted is True
-    executor.execute.assert_called_once_with(item, 700, {}, use_archive=False)
+    executor.execute.assert_called_once_with(item, 700, {}, use_archive=False, head_block=1000)
 
 
 def test_submit_block_executes_old_block_with_archive():
@@ -60,7 +60,7 @@ def test_submit_block_executes_old_block_with_archive():
     submitted = wb.submit_block(item, 699, {}, executed_blocks=set(), head_block=699 + ARCHIVE_BLOCK_THRESHOLD + 1)
 
     assert submitted is True
-    executor.execute.assert_called_once_with(item, 699, {}, use_archive=True)
+    executor.execute.assert_called_once_with(item, 699, {}, use_archive=True, head_block=1000)
 
 
 def test_submit_block_passes_args_through():
@@ -71,7 +71,7 @@ def test_submit_block_passes_args_through():
     submitted = wb.submit_block(item, 100, {"netuid": 5}, executed_blocks=set(), head_block=100)
 
     assert submitted is True
-    executor.execute.assert_called_once_with(item, 100, {"netuid": 5}, use_archive=False)
+    executor.execute.assert_called_once_with(item, 100, {"netuid": 5}, use_archive=False, head_block=100)
 
 
 def test_submit_block_routes_to_task_backfill_queue():
@@ -87,6 +87,7 @@ def test_submit_block_routes_to_task_backfill_queue():
         100,
         {},
         use_archive=False,
+        head_block=100,
         queue="block-backfill",
     )
 
@@ -101,8 +102,8 @@ def test_submit_block_routes_each_task_to_its_own_backfill_queue():
     wb.submit_block(second_item, 100, {}, executed_blocks=set(), head_block=100)
 
     assert executor.execute.call_args_list == [
-        ((first_item, 100, {}), {"use_archive": False, "queue": "first-backfill"}),
-        ((second_item, 100, {}), {"use_archive": False, "queue": "second-backfill"}),
+        ((first_item, 100, {}), {"use_archive": False, "head_block": 100, "queue": "first-backfill"}),
+        ((second_item, 100, {}), {"use_archive": False, "head_block": 100, "queue": "second-backfill"}),
     ]
 
 

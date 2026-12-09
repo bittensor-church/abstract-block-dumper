@@ -4,6 +4,7 @@ import structlog
 
 import abstract_block_dumper._internal.dal.django_dal as abd_dal
 from abstract_block_dumper._internal.dal.memory_registry import RegistryItem
+from abstract_block_dumper._internal.services.archive_network import record_archive_switch
 from abstract_block_dumper._internal.services.metrics import increment_tasks_submitted
 from abstract_block_dumper.models import TaskAttempt
 
@@ -19,7 +20,14 @@ class CeleryExecutor:
         *,
         use_archive: bool = False,
         queue: str | None = None,
+        head_block: int | None = None,
     ) -> None:
+        """
+        Record the attempt for `block_number` and send it to Celery, unless it already ran or runs.
+
+        `head_block` is the chain head the submission is made against; from it the attempt
+        records when its block needs the archive network.
+        """
         task_attempt, created = abd_dal.task_create_or_get_pending(
             block_number=block_number,
             executable_path=registry_item.executable_path,
@@ -37,6 +45,13 @@ class CeleryExecutor:
         # by a different process — can be re-dispatched to the same queue, and stamp
         # the row as dispatched now.
         abd_dal.task_record_dispatch(task_attempt, queue)
+        record_archive_switch(
+            task_attempt.id,
+            block_number,
+            registry_item.block_time_seconds,
+            use_archive=use_archive,
+            head_block=head_block,
+        )
 
         task_kwargs = {
             "block_number": block_number,

@@ -188,6 +188,25 @@ def set_give_up_deadline(task_id: int, seconds_from_now: float) -> None:
     TaskAttempt.objects.filter(id=task_id).update(give_up_at=Coalesce(F("give_up_at"), db_now_offset(seconds_from_now)))
 
 
+def set_archive_after(task_id: int, seconds_from_now: float) -> None:
+    """Record when the attempt's block needs the archive network; an earlier recorded time is kept."""
+    archive_after = db_now_offset(seconds_from_now)
+    TaskAttempt.objects.filter(Q(archive_after__isnull=True) | Q(archive_after__gt=archive_after), id=task_id).update(
+        archive_after=archive_after
+    )
+
+
+def archive_due(task_id: int, *, unrecorded_after_seconds: float) -> bool:
+    """
+    Whether the attempt's block needs the archive network by now.
+
+    An attempt without a recorded time counts `unrecorded_after_seconds` from its creation.
+    """
+    due = Q(archive_after__lte=db_now())
+    unrecorded = Q(archive_after__isnull=True, created_at__lte=db_now_offset(-unrecorded_after_seconds))
+    return TaskAttempt.objects.filter(due | unrecorded, id=task_id).exists()
+
+
 def give_up_if_past_deadline(task_id: int) -> bool:
     """Give up a PENDING or FAILED attempt whose give-up deadline has passed."""
     updated = TaskAttempt.objects.filter(

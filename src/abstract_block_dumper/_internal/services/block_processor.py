@@ -75,7 +75,7 @@ class BlockProcessor:
                 if registry_item.live_queue is not None:
                     self.queue_executor.execute(registry_item, block_number, args, head_block=block_number)
                 else:
-                    self.executor.execute(registry_item, block_number, args)
+                    self.executor.execute(registry_item, block_number, args, head_block=block_number)
             except ConditionEvaluationError as e:
                 logger.warning(
                     "Condition evaluation failed, skipping task",
@@ -152,6 +152,7 @@ class BlockProcessor:
             task_attempt.args_dict,
             use_archive=use_archive,
             queue=queue,
+            head_block=head_block,
         )
 
         record_task_recovered(task_attempt.executable_path.split(".")[-1], previous_status)

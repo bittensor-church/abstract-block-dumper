@@ -206,10 +206,14 @@ def process_multi_netuid_task(block_number: int, netuid: int):
   counter. Argument dicts must be JSON-serializable.
 - `celery_kwargs` apply both to the task declaration and to every submission; `args`,
   `kwargs` and `eta` in it are ignored at submission because the library sets them.
-- A function that declares `**kwargs` also receives `_use_archive_network`, which is `True`
-  for blocks more than 300 behind the chain head. The scheduler decides it when it sends the
-  task. A worker running a retry reads the chain head from `BITTENSOR_NETWORK` and decides
-  again, because the block may have crossed that line while the task waited.
+- A function that declares `**kwargs` also receives `_use_archive_network`. `True` tells it to
+  read from the archive network, because a regular node may no longer hold a block that is
+  more than 300 behind the chain head. The scheduler knows the head when it sends a task and
+  records on the `TaskAttempt` when the block will get that old, assuming one block every 12
+  seconds (`block_time_seconds` of a `BlockDumper`). Every run, first or retry, compares that
+  time with the clock, so a block that got too old while its task waited is still read from
+  the archive network. The flag turns `True` 50 blocks early, at 251 blocks behind, in case
+  the head the scheduler knew was a few minutes old.
 - The return value is stored in `TaskAttempt.execution_result`, so it must be
   JSON-serializable.
 
@@ -617,7 +621,6 @@ CELERY_RESULT_BACKEND = "redis://localhost:6379/0"
 BITTENSOR_NETWORK = "finney"  # Options: 'finney', 'local', 'test', 'devnet', 'archive'
 BLOCK_DUMPER_START_FROM_BLOCK = "current"  # Options: None, 'current', or int
 BLOCK_DUMPER_POLL_INTERVAL = 1  # seconds between polling for new blocks
-BLOCK_DUMPER_HEAD_CACHE_TTL = 12.0  # seconds a worker reuses the chain head it read for a retry
 BLOCK_DUMPER_LOOKBACK_ENABLED = True  # honor per-task backfilling_lookback (default True)
 BLOCK_TASK_FAST_RETRY_ATTEMPTS = 2
 BLOCK_TASK_FAST_RETRY_DELAY_SECONDS = 5
@@ -673,19 +676,6 @@ BLOCK_DUMPER_POLL_INTERVAL = 5
 > - Lower values (1-2s): Near real-time processing, higher CPU/network usage
 > - Higher values (10-60s): Reduced load but delayed processing
 > - Very low values (<1s): May cause rate limiting
-
----
-
-### `BLOCK_DUMPER_HEAD_CACHE_TTL`
-- **Type:** `float`
-- **Default:** `12.0`
-- **Description:** How long a worker may reuse a reading of the current block height, in seconds. Blocks more than 300 behind the chain head have to be read from the archive network. A worker running a retry reads the chain head to check whether the block has crossed that line since the task was first sent. Looking that up for every retry would be wasteful when many tasks fail at once, so each worker process remembers the answer for this long. The default is roughly one block.
-
-```python
-BLOCK_DUMPER_HEAD_CACHE_TTL = 12.0
-```
-
-> Raise it to make fewer lookups, lower it if retried blocks near the 300-block boundary are being sent to the wrong network.
 
 ---
 
