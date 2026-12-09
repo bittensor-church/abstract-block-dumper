@@ -142,12 +142,11 @@ def _celery_task_wrapper(
         sig = inspect.signature(func)
         has_var_keyword = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
         if has_var_keyword:
-            # The hint is computed at dispatch but travels only in the Celery message,
-            # so retries -- which rebuild their kwargs from the TaskAttempt row -- arrive
-            # without it. Resolve it here instead. The head only moves forward, so this
-            # can only ever correct a missing hint upwards. Resolved lazily, because
-            # only a function taking **kwargs ever receives the result.
-            use_archive_network = resolve_use_archive_network(block_number, hint=use_archive_network)
+            # A retry is rebuilt from the TaskAttempt row, which never held the hint, and
+            # the block may have crossed the archive threshold while it waited. A failed
+            # run has counted itself by now, so any count above zero means a retry.
+            if task_attempt.attempt_count > 0:
+                use_archive_network = resolve_use_archive_network(block_number, hint=use_archive_network)
             execution_kwargs["_use_archive_network"] = use_archive_network
 
         task_name = executable_path.split(".")[-1]  # Get short task name

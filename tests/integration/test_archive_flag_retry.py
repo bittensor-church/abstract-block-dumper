@@ -1,23 +1,32 @@
 """
-The archive hint must survive a retry.
+A retried task must read its block from the right network.
 
-``_use_archive_network`` never reaches the database: it is stripped from
-``args_json`` and travels only in the Celery message. Both retry paths rebuild
-their kwargs from the ``TaskAttempt`` row, so the hint has no way back and the
-worker would fall through to ``False`` — asking a pruned node for state it does
-not keep, deterministically, until attempts run out.
+``_use_archive_network`` is decided when a task is first sent and never reaches the
+database. A block can cross the archive threshold while its task waits for a retry,
+so the worker running a retry compares the block against the chain head itself. A
+first run trusts the flag it was sent with and costs no head read.
 """
 
 from unittest.mock import patch
 
 import pytest
 
+import abstract_block_dumper._internal.services.utils as abd_utils
 from abstract_block_dumper._internal.services.archive_hint import reset_head_cache
 from abstract_block_dumper.models import TaskAttempt
 from abstract_block_dumper.v1.decorators import block_task
+from abstract_block_dumper.v1.dumper import BlockDumper, Queue
 from tests.conftest import MockedSubtensor
 
 RECEIVED_HINTS: list[bool] = []
+BLOCK = 1000
+# The block is 290 behind this head: still served by a regular node.
+HEAD_BEFORE_THRESHOLD = BLOCK + 290
+# The block is 306 behind this head: only the archive network still has it.
+HEAD_PAST_THRESHOLD = BLOCK + 306
+QUEUE = Queue("archive-flag")
+# Counts runs a worker switched to the archive network; runs sent with the flag are counted when sent.
+SWITCHED_TO_ARCHIVE = "abstract_block_dumper._internal.services.archive_hint.increment_archive_network_usage"
 
 
 def archive_aware_task(block_number: int, **kwargs) -> str:
@@ -46,98 +55,150 @@ def clean_hint_state():
     reset_head_cache()
 
 
-def patched_head(head: int):
-    return patch(
-        "abstract_block_dumper._internal.services.utils.get_bittensor_client",
-        return_value=MockedSubtensor(current_block=head),
+@pytest.fixture
+def dumper(celery_test_app) -> BlockDumper:
+    return BlockDumper(celery_app=celery_test_app)
+
+
+def patched_head(subtensor: MockedSubtensor):
+    return patch("abstract_block_dumper._internal.services.utils.get_bittensor_client", return_value=subtensor)
+
+
+def _attempt(func, *, attempt_count: int = 0) -> TaskAttempt:
+    return TaskAttempt.objects.create(
+        block_number=BLOCK,
+        executable_path=abd_utils.get_executable_path(func),
+        status=TaskAttempt.Status.PENDING,
+        attempt_count=attempt_count,
     )
 
 
+def _release_for_retry() -> None:
+    """Stand in for the retry message becoming due: the attempt is PENDING again."""
+    TaskAttempt.objects.filter(block_number=BLOCK).update(status=TaskAttempt.Status.PENDING)
+
+
+# --- @block_task -----------------------------------------------------------------
+
+
 @pytest.mark.django_db
-def test_retry_kwargs_without_the_hint_still_reach_the_archive_node():
-    """A retry rebuilt from the row carries no hint; the worker must recompute it."""
+def test_first_run_trusts_its_flag_and_costs_no_head_read():
     celery_task = block_task(archive_aware_task)
-    executable_path = f"{archive_aware_task.__module__}.{archive_aware_task.__name__}"
-    TaskAttempt.objects.create(
-        block_number=100,
-        executable_path=executable_path,
-        status=TaskAttempt.Status.PENDING,
-    )
+    _attempt(archive_aware_task)
+    subtensor = MockedSubtensor(current_block=HEAD_PAST_THRESHOLD)
 
-    # 900 blocks behind the head — well past the 300-block archive threshold.
-    with patched_head(1000):
-        celery_task(block_number=100)
+    with patched_head(subtensor):
+        celery_task(block_number=BLOCK, _use_archive_network=False)
 
-    assert RECEIVED_HINTS == [True]
+    assert (RECEIVED_HINTS, subtensor.block_reads) == ([False], 0)
 
 
 @pytest.mark.django_db
-def test_hint_survives_a_full_dispatch_failure_retry_cycle():
-    """End-to-end: dispatch with the hint, fail, re-run the kwargs the retry actually sends."""
+def test_retry_of_a_block_that_crossed_the_threshold_reads_the_archive_network():
+    """The flag was right when the task was first sent and went stale while it waited."""
     celery_task = block_task(failing_archive_aware_task)
-    executable_path = f"{failing_archive_aware_task.__module__}.{failing_archive_aware_task.__name__}"
-    TaskAttempt.objects.create(
-        block_number=100,
-        executable_path=executable_path,
-        status=TaskAttempt.Status.PENDING,
-    )
+    _attempt(failing_archive_aware_task)
+    subtensor = MockedSubtensor(current_block=HEAD_BEFORE_THRESHOLD)
 
-    with patched_head(1000), patch.object(celery_task, "apply_async") as apply_async:
-        # Attempt 1: dispatched live, so the scheduler computed the hint for us.
-        celery_task(block_number=100, _use_archive_network=True)
+    with (
+        patched_head(subtensor),
+        patch.object(celery_task, "apply_async") as apply_async,
+        patch(SWITCHED_TO_ARCHIVE) as switched,
+    ):
+        celery_task(block_number=BLOCK, _use_archive_network=False)
+
+        subtensor.set_current_block(HEAD_PAST_THRESHOLD)
+        _release_for_retry()
+        celery_task(**apply_async.call_args.kwargs["kwargs"])
+
+    assert (RECEIVED_HINTS, switched.call_count) == ([False, True], 1)
+
+
+@pytest.mark.django_db
+def test_retry_keeps_the_archive_network_for_a_block_that_already_needed_it():
+    """The retry message is rebuilt from the row, which never held the flag."""
+    celery_task = block_task(failing_archive_aware_task)
+    _attempt(failing_archive_aware_task)
+
+    with (
+        patched_head(MockedSubtensor(current_block=HEAD_PAST_THRESHOLD)),
+        patch.object(celery_task, "apply_async") as apply_async,
+    ):
+        celery_task(block_number=BLOCK, _use_archive_network=True)
 
         retry_kwargs = apply_async.call_args.kwargs["kwargs"]
-        # The row is the only source of retry kwargs, so the hint is genuinely gone.
         assert "_use_archive_network" not in retry_kwargs
-
-        TaskAttempt.objects.filter(block_number=100).update(status=TaskAttempt.Status.PENDING)
-
-        # Attempt 2: exactly the message the retry sends.
+        _release_for_retry()
         celery_task(**retry_kwargs)
 
     assert RECEIVED_HINTS == [True, True]
 
 
 @pytest.mark.django_db
-def test_recent_block_is_not_pushed_onto_the_archive_node():
-    """Recomputing must not send every retry to the archive node."""
+def test_retry_of_a_recent_block_stays_on_the_regular_network():
     celery_task = block_task(archive_aware_task)
-    executable_path = f"{archive_aware_task.__module__}.{archive_aware_task.__name__}"
-    TaskAttempt.objects.create(
-        block_number=990,
-        executable_path=executable_path,
-        status=TaskAttempt.Status.PENDING,
-    )
+    _attempt(archive_aware_task, attempt_count=1)
 
-    with patched_head(1000):
-        celery_task(block_number=990)
+    with patched_head(MockedSubtensor(current_block=HEAD_BEFORE_THRESHOLD)), patch(SWITCHED_TO_ARCHIVE) as switched:
+        celery_task(block_number=BLOCK)
 
-    assert RECEIVED_HINTS == [False]
+    assert (RECEIVED_HINTS, switched.call_count) == ([False], 0)
 
 
 @pytest.mark.django_db
-def test_task_without_var_keyword_costs_no_head_read():
-    """
-    Functions that do not accept **kwargs never receive the hint.
-
-    Resolving it for them would buy nothing and cost a head read on every execution,
-    so the resolver must not be reached at all.
-    """
-    subtensor = MockedSubtensor(current_block=1000)
-
+def test_retry_of_a_task_without_var_keyword_costs_no_head_read():
+    """A function without **kwargs never receives the flag, so resolving it would buy nothing."""
     celery_task = block_task(plain_task)
-    executable_path = f"{plain_task.__module__}.{plain_task.__name__}"
-    TaskAttempt.objects.create(
-        block_number=100,
-        executable_path=executable_path,
-        status=TaskAttempt.Status.PENDING,
-    )
+    _attempt(plain_task, attempt_count=1)
+    subtensor = MockedSubtensor(current_block=HEAD_PAST_THRESHOLD)
 
-    with patch(
-        "abstract_block_dumper._internal.services.utils.get_bittensor_client",
-        return_value=subtensor,
-    ):
-        celery_task(block_number=100)
+    with patched_head(subtensor):
+        celery_task(block_number=BLOCK)
 
-    assert TaskAttempt.objects.get(block_number=100).status == TaskAttempt.Status.SUCCESS
+    assert TaskAttempt.objects.get(block_number=BLOCK).status == TaskAttempt.Status.SUCCESS
     assert subtensor.block_reads == 0
+
+
+# --- BlockDumper -----------------------------------------------------------------
+
+
+@pytest.mark.django_db
+def test_block_dumper_first_run_trusts_its_flag_and_costs_no_head_read(dumper):
+    celery_task = dumper.block_task(live_queue=QUEUE, backfill_queue=QUEUE)(archive_aware_task)
+    _attempt(archive_aware_task)
+    subtensor = MockedSubtensor(current_block=HEAD_PAST_THRESHOLD)
+
+    with patched_head(subtensor):
+        celery_task(BLOCK, _use_archive_network=False)
+
+    assert (RECEIVED_HINTS, subtensor.block_reads) == ([False], 0)
+
+
+@pytest.mark.django_db
+def test_block_dumper_retry_of_a_block_that_crossed_the_threshold_reads_the_archive_network(dumper):
+    celery_task = dumper.block_task(live_queue=QUEUE, backfill_queue=QUEUE)(failing_archive_aware_task)
+    _attempt(failing_archive_aware_task)
+    subtensor = MockedSubtensor(current_block=HEAD_BEFORE_THRESHOLD)
+
+    with (
+        patched_head(subtensor),
+        patch.object(celery_task, "apply_async") as apply_async,
+        patch(SWITCHED_TO_ARCHIVE) as switched,
+    ):
+        celery_task(BLOCK, _use_archive_network=False)
+
+        subtensor.set_current_block(HEAD_PAST_THRESHOLD)
+        celery_task(**apply_async.call_args.kwargs["kwargs"])
+
+    assert (RECEIVED_HINTS, switched.call_count) == ([False, True], 1)
+
+
+@pytest.mark.django_db
+def test_block_dumper_retry_of_a_recent_block_stays_on_the_regular_network(dumper):
+    celery_task = dumper.block_task(live_queue=QUEUE, backfill_queue=QUEUE)(archive_aware_task)
+    _attempt(archive_aware_task, attempt_count=1)
+
+    with patched_head(MockedSubtensor(current_block=HEAD_BEFORE_THRESHOLD)), patch(SWITCHED_TO_ARCHIVE) as switched:
+        celery_task(BLOCK)
+
+    assert (RECEIVED_HINTS, switched.call_count) == ([False], 0)

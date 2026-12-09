@@ -1,15 +1,14 @@
 """
-Resolve the archive-network hint at execution time.
+Resolve the archive-network hint of a retried task when it runs.
 
-``_use_archive_network`` is computed when a task is dispatched but consumed when a
-worker runs it, and an ETA sits between the two. Retries rebuild their kwargs from
-the ``TaskAttempt`` row, which never held the hint -- it is stripped from
-``args_json`` and travels in the Celery message alone -- so a retried historical
-block would otherwise fall back to ``False`` and query a pruned node.
+``_use_archive_network`` is computed when a task is first sent and is never stored on
+the ``TaskAttempt`` row. A block can cross the archive threshold while its task waits
+for a retry, so the worker running a retry compares the block against the chain head
+itself. A first run trusts the hint it was sent with and does not read the head.
 
 The chain head only moves forward, so ``use_archive`` is monotone: once true, always
-true. Recomputing at execution can therefore only correct ``False`` to ``True``,
-never the harmful direction, which is why nothing needs persisting on the row.
+true. Recomputing can therefore only correct ``False`` to ``True``, never the harmful
+direction, which is why nothing needs persisting on the row.
 """
 
 import time
@@ -19,6 +18,7 @@ from django.conf import settings
 
 import abstract_block_dumper._internal.services.utils as abd_utils
 from abstract_block_dumper._internal.services.archive_network import ARCHIVE_BLOCK_THRESHOLD
+from abstract_block_dumper._internal.services.metrics import increment_archive_network_usage
 
 logger = structlog.get_logger(__name__)
 
@@ -85,9 +85,10 @@ def resolve_use_archive_network(
     """
     Decide whether ``block_number`` needs the archive network, as of now.
 
-    ``hint`` is the value that arrived in the Celery message, which is absent on
-    retries. A true hint is never downgraded: the head has only moved further away
-    since it was computed, so the block can only need the archive network more.
+    ``hint`` is the value that arrived in the Celery message. A true hint is never
+    downgraded: the head has only moved further away since it was computed, so the
+    block can only need the archive network more. A run switched to the archive
+    network here counts as archive usage; one sent with the hint was counted then.
     """
     if hint:
         return True
@@ -96,4 +97,7 @@ def resolve_use_archive_network(
     if head is None:
         return hint
 
-    return (head - block_number) > threshold
+    use_archive = (head - block_number) > threshold
+    if use_archive:
+        increment_archive_network_usage()
+    return use_archive

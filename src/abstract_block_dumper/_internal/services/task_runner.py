@@ -26,6 +26,7 @@ import abstract_block_dumper._internal.dal.attempt_transitions as transitions
 import abstract_block_dumper._internal.services.utils as abd_utils
 from abstract_block_dumper._internal.dal.memory_registry import BaseRegistry, task_registry
 from abstract_block_dumper._internal.exceptions import CeleryTaskLockedError
+from abstract_block_dumper._internal.services.archive_hint import resolve_use_archive_network
 from abstract_block_dumper._internal.services.metrics import observe_task_execution_time, record_task_execution
 from abstract_block_dumper._internal.services.queue_executor import QueueExecutor
 from abstract_block_dumper._internal.services.recovery_settings import lease_seconds
@@ -65,6 +66,10 @@ class TaskRunner:
 
         execution_kwargs = {"block_number": block_number, **kwargs}
         if _accepts_var_keyword(func):
+            # The block may have crossed the archive threshold while the attempt waited
+            # for this retry. The claim has counted this run, so a first run stands at 1.
+            if task_attempt.attempt_count > 1:
+                use_archive_network = resolve_use_archive_network(block_number, hint=use_archive_network)
             execution_kwargs["_use_archive_network"] = use_archive_network
 
         task_name = executable_path.split(".")[-1]
