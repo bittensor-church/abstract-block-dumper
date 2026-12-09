@@ -156,8 +156,10 @@ class TaskScheduler:
         Advance one chain head by a single poll.
 
         Failures stay inside the head that caused them: a head whose read or processing
-        raises loses only its own turn, so an unhealthy one (eg. a stalled chain read)
-        cannot starve the heads that are still healthy.
+        raises loses only its own turn, so an unhealthy one (eg. one whose blocks fail to
+        process) cannot starve the heads that are still healthy. A read that stalls is not
+        covered: it blocks this thread, and every head with it, until the SDK answers or
+        gives up.
         """
         if not self._ensure_starting_block(block_source, registry_items):
             return
