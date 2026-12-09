@@ -1,0 +1,1 @@
+Upgraded the bittensor SDK requirement to >=11.3.0. `finalized=True` tasks now read the finalized head through the SDK's `Subtensor.finalized_block` property instead of over a second, raw RPC connection, so both chain heads share one connection and the SDK's own timeout and reconnect handling.
