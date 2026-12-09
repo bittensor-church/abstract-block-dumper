@@ -1,1 +1,0 @@
-The scheduler now notices that the chain has moved on. It read the current block height once at startup and then reused that number forever, so the longer it ran, the more old blocks it mistook for recent ones and sent to a node that had already discarded them. The height is now re-read every `BLOCK_DUMPER_HEAD_CACHE_TTL` seconds.
