@@ -53,7 +53,7 @@ test = [
 requires-dist = [
     { name = "bittensor", specifier = ">=11.3.0" },
     { name = "celery", specifier = ">=5.3" },
-    { name = "django", specifier = ">=3.2,<6.0" },
+    { name = "django", specifier = ">=5.2,<7.0" },
     { name = "prometheus-client", marker = "extra == 'prometheus'", specifier = ">=0.17.0" },
     { name = "structlog", specifier = ">=25.4.0" },
 ]
