@@ -96,7 +96,7 @@ class BackfillScheduler:
         self.is_running = False
         self._subtensor: bt.Subtensor | None = None
         self._current_head_cache: int | None = None
-        # BlockDumper blocks are measured against a head refreshed while the backfill runs.
+        # Blocks are measured against a head refreshed while the backfill runs.
         self._dumper_head_cache: int | None = None
         self._dumper_head_read_at: float | None = None
 
@@ -117,12 +117,13 @@ class BackfillScheduler:
 
     def _latest_dumper_head(self, block_number: int) -> int:
         """
-        The chain head to measure a `BlockDumper` block against, read at most every `HEAD_REFRESH_SECONDS`.
+        The chain head to measure a block against, read at most every `HEAD_REFRESH_SECONDS`.
 
-        Waiting for room in a throttled queue can stretch a backfill over hours, far enough for
-        the head to move a block past the archive threshold. A failed read keeps the last known
-        head and is not repeated until the next refresh. With no head known at all, the block
-        itself stands in, which makes its distance 0: never archive.
+        A rate limit or waiting for room in a throttled queue can stretch a backfill over
+        hours, far enough for the head to move a block past the archive threshold. A failed
+        read keeps the last known head and is not repeated until the next refresh. With no
+        head known at all, the block itself stands in, which makes its distance 0: never
+        archive.
         """
         now = time.monotonic()
         if self._dumper_head_read_at is None or now - self._dumper_head_read_at >= HEAD_REFRESH_SECONDS:
@@ -374,9 +375,6 @@ class BackfillScheduler:
         executed_blocks_cache: dict[tuple[str, str], set[int]],
     ) -> None:
         """Process a registry item for backfill - only submits if not already executed."""
-        # When the head is unknown, fall back to block_number so the archive delta is 0
-        # (never archive), matching the removed _requires_archive_network's None behavior.
-        head_block = self._current_head_cache if self._current_head_cache is not None else block_number
         for args in registry_item.get_execution_args():
             args_json = serialize_args(args)
             cache_key = (registry_item.executable_path, args_json)
@@ -398,7 +396,7 @@ class BackfillScheduler:
                         block_number,
                         args,
                         executed_blocks,
-                        head_block=head_block,
+                        head_block=self._latest_dumper_head(block_number),
                     )
             except Exception:
                 logger.exception(
