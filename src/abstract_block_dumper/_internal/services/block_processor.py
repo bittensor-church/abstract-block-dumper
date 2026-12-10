@@ -9,11 +9,10 @@ from django.utils import timezone
 import abstract_block_dumper._internal.dal.django_dal as abd_dal
 from abstract_block_dumper._internal.dal.memory_registry import BaseRegistry, RegistryItem, task_registry
 from abstract_block_dumper._internal.exceptions import ConditionEvaluationError
-from abstract_block_dumper._internal.services.archive_network import on_archive_network
+from abstract_block_dumper._internal.services.archive_network import needs_archive_on_resend
 from abstract_block_dumper._internal.services.executor import CeleryExecutor
 from abstract_block_dumper._internal.services.metrics import increment_archive_network_usage, record_task_recovered
 from abstract_block_dumper._internal.services.queue_executor import QueueExecutor
-from abstract_block_dumper._internal.services.window_backfiller import ARCHIVE_BLOCK_THRESHOLD
 from abstract_block_dumper.models import TaskAttempt
 
 logger = structlog.get_logger(__name__)
@@ -103,8 +102,7 @@ class BlockProcessor:
             stale_after_seconds: How long an attempt may sit without progress before it
                 counts as stuck.
             limit: Maximum number of attempts to re-dispatch in this call.
-            head_block: Current chain head; a re-dispatched block too far behind it reads
-                the archive network. So does any block sure to be there, whatever the head.
+            head_block: Current chain head, if known, for detecting pruned blocks.
 
         Returns:
             The number of attempts re-dispatched.
@@ -143,12 +141,7 @@ class BlockProcessor:
             # up again one timeout later rather than on every sweep.
             abd_dal.reset_to_pending(task_attempt)
 
-        too_old_for_a_regular_node = (
-            head_block is not None and (head_block - task_attempt.block_number) > ARCHIVE_BLOCK_THRESHOLD
-        )
-        use_archive = too_old_for_a_regular_node or on_archive_network(
-            task_attempt, timezone.now(), registry_item.block_time_seconds
-        )
+        use_archive = needs_archive_on_resend(task_attempt, registry_item.block_time_seconds, head_block=head_block)
         if use_archive:
             increment_archive_network_usage()
         queue = task_attempt.celery_queue_override
