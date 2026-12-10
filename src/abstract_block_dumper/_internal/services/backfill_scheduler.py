@@ -16,7 +16,7 @@ import structlog
 import abstract_block_dumper._internal.dal.django_dal as abd_dal
 import abstract_block_dumper._internal.services.utils as abd_utils
 from abstract_block_dumper._internal.dal.db_connections import close_stale_connections
-from abstract_block_dumper._internal.services.archive_network import head_after
+from abstract_block_dumper._internal.services.archive_network import ChainHead, head_after
 from abstract_block_dumper._internal.services.block_processor import BaseBlockProcessor, block_processor_factory
 from abstract_block_dumper._internal.services.block_source import LATEST_BLOCK_SOURCE
 from abstract_block_dumper._internal.services.metrics import (
@@ -117,16 +117,12 @@ class BackfillScheduler:
         blocks_behind = self._current_head_cache - block_number
         return ARCHIVE_NETWORK if blocks_behind > ARCHIVE_BLOCK_THRESHOLD else self.network
 
-    def _latest_dumper_head(self, block_number: int, block_time_seconds: float) -> int:
+    def _backfill_head(self, block_number: int, block_time_seconds: float) -> ChainHead:
         """
         The chain head to measure a block against, read at most every `HEAD_REFRESH_SECONDS`.
 
-        A rate limit or waiting for room in a throttled queue can stretch a backfill over
-        hours, far enough for the head to move a block past the archive threshold. A failed
-        read is not repeated until the next refresh. The last head read is moved on by the
-        blocks the chain has produced since, so it stays right however long the reads keep
-        failing. With no head known at all, the block itself stands in, which makes its
-        distance 0: never archive.
+        The observed height sets queue give-up deadlines. Archive routing can use the
+        estimated height while the cached observation ages or a refresh fails.
         """
         tried_at = self._dumper_head_refresh_tried_at
         if tried_at is None or time.monotonic() - tried_at >= HEAD_REFRESH_SECONDS:
@@ -141,8 +137,11 @@ class BackfillScheduler:
                     exc_info=True,
                 )
         if self._dumper_head_cache is None or self._dumper_head_read_at is None:
-            return block_number
-        return head_after(self._dumper_head_cache, time.monotonic() - self._dumper_head_read_at, block_time_seconds)
+            return ChainHead(None, block_number)
+        estimated = head_after(
+            self._dumper_head_cache, time.monotonic() - self._dumper_head_read_at, block_time_seconds
+        )
+        return ChainHead(self._dumper_head_cache, estimated)
 
     def start(self) -> DryRunStats | None:
         """
@@ -393,7 +392,7 @@ class BackfillScheduler:
                         block_number,
                         args,
                         executed_blocks,
-                        head_block=lambda: self._latest_dumper_head(block_number, registry_item.block_time_seconds),
+                        head_block=lambda: self._backfill_head(block_number, registry_item.block_time_seconds),
                         gate=self.throttle_gate,
                     )
                 else:
@@ -402,7 +401,7 @@ class BackfillScheduler:
                         block_number,
                         args,
                         executed_blocks,
-                        head_block=self._latest_dumper_head(block_number, registry_item.block_time_seconds),
+                        head_block=self._backfill_head(block_number, registry_item.block_time_seconds).estimated,
                     )
             except Exception:
                 logger.exception(

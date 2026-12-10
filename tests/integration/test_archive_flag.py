@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import PropertyMock, patch
 
 import pytest
+from django.test import override_settings
 from django.utils import timezone
 from freezegun import freeze_time
 
@@ -23,10 +24,11 @@ from abstract_block_dumper._internal.services.block_processor import block_proce
 from abstract_block_dumper._internal.services.executor import CeleryExecutor
 from abstract_block_dumper._internal.services.queue_backfiller import QueueBackfiller
 from abstract_block_dumper._internal.services.queue_executor import QueueExecutor
+from abstract_block_dumper._internal.services.scheduler import task_scheduler_factory
 from abstract_block_dumper._internal.services.window_backfiller import WindowBackfiller
 from abstract_block_dumper.models import TaskAttempt
 from abstract_block_dumper.v1.decorators import block_task
-from abstract_block_dumper.v1.dumper import BlockDumper, Queue
+from abstract_block_dumper.v1.dumper import BlockDumper, Queue, RetryPolicy
 
 RECEIVED_HINTS: list[bool] = []
 BLOCK = 1000
@@ -395,3 +397,103 @@ def test_block_dumper_attempt_without_a_recorded_time_reads_the_archive_network_
     celery_task(BLOCK)
 
     assert RECEIVED_HINTS == [expected_hint]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("has_latest_task", [False, True], ids=["finalized only", "finalized registered first"])
+@pytest.mark.parametrize("use_dumper", [False, True], ids=["decorator", "dumper"])
+@override_settings(BLOCK_DUMPER_START_FROM_BLOCK=999)
+def test_finalized_live_and_lookback_tasks_use_the_latest_height_for_archive(dumper, has_latest_task, use_dumper):
+    if use_dumper:
+        dumper.block_task(live_queue=QUEUE, backfill_queue=QUEUE, finalized=True, backfilling_lookback=1)(
+            archive_aware_task
+        )
+    else:
+        block_task(finalized=True, backfilling_lookback=1)(archive_aware_task)
+    if has_latest_task:
+        block_task(plain_task)
+
+    with (
+        patch("abstract_block_dumper._internal.services.utils.get_bittensor_client") as get_client,
+        patch("abstract_block_dumper._internal.services.scheduler.time.sleep", side_effect=KeyboardInterrupt),
+    ):
+        get_client.return_value.block = 1301
+        get_client.return_value.finalized_block = 1000
+        task_scheduler_factory().start()
+
+    assert list(
+        TaskAttempt.objects.filter(executable_path=abd_utils.get_executable_path(archive_aware_task))
+        .order_by("block_number")
+        .values_list("block_number", "execution_result")
+    ) == [(999, "Processed block 999"), (1000, "Processed block 1000")]
+    assert RECEIVED_HINTS == [True, True]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("delay", [48, 84], ids=["within head cache lifetime", "refresh fails"])
+def test_backfill_estimate_cannot_give_up_a_block_at_the_observed_tip(celery_test_app, delay):
+    queue = Queue("short-age", retry=RetryPolicy(give_up_after_blocks=3))
+    BlockDumper(celery_app=celery_test_app).block_task(live_queue=queue)(archive_aware_task)
+    with (
+        patch("abstract_block_dumper._internal.services.utils.get_bittensor_client") as get_client,
+        freeze_time(timezone.now()) as clock,
+        patch(BACKFILL_SLEEP, side_effect=lambda seconds: clock.tick(timedelta(seconds=seconds))),
+    ):
+        type(get_client.return_value).block = PropertyMock(side_effect=[1001, ConnectionError("head unavailable")])
+        backfill_scheduler_factory(from_block=1000, to_block=1001, rate_limit=delay).start()
+
+    assert list(
+        TaskAttempt.objects.order_by("block_number").values_list("block_number", "status", "give_up_reason")
+    ) == [
+        (1000, TaskAttempt.Status.SUCCESS, None),
+        (1001, TaskAttempt.Status.SUCCESS, None),
+    ]
+
+
+@pytest.mark.django_db
+@override_settings(BLOCK_DUMPER_START_FROM_BLOCK=1000, BLOCK_DUMPER_STALE_TASK_TIMEOUT_SECONDS=60)
+def test_sweep_estimates_archive_routing_but_recovers_a_block_at_the_observed_tip(celery_test_app):
+    queue = Queue("short-age", retry=RetryPolicy(give_up_after_blocks=3))
+    BlockDumper(celery_app=celery_test_app).block_task(live_queue=queue)(archive_aware_task)
+    # A lost submission whose give-up deadline was never written.
+    attempt = _attempt(archive_aware_task)
+    TaskAttempt.objects.filter(pk=attempt.pk).update(dispatch_queue=queue.name)
+    with (
+        patch("abstract_block_dumper._internal.services.utils.get_bittensor_client") as get_client,
+        freeze_time(timezone.now()) as clock,
+    ):
+        type(get_client.return_value).block = PropertyMock(side_effect=[1000, ConnectionError("head unavailable")])
+
+        waits = iter([timedelta(hours=2)])
+
+        def sleep(_seconds):
+            advance = next(waits, None)
+            if advance is None:
+                raise KeyboardInterrupt
+            clock.tick(advance)
+
+        with patch("abstract_block_dumper._internal.services.scheduler.time.sleep", side_effect=sleep):
+            task_scheduler_factory().start()
+
+    attempt.refresh_from_db()
+    assert (attempt.status, attempt.give_up_reason, RECEIVED_HINTS) == (TaskAttempt.Status.SUCCESS, None, [True])
+
+
+@pytest.mark.django_db
+@override_settings(BLOCK_DUMPER_START_FROM_BLOCK=999)
+def test_unavailable_latest_head_does_not_stop_finalized_work():
+    block_task(finalized=True)(archive_aware_task)
+    with (
+        patch("abstract_block_dumper._internal.services.utils.get_bittensor_client") as get_client,
+        patch("abstract_block_dumper._internal.services.scheduler.time.sleep", side_effect=KeyboardInterrupt),
+    ):
+        type(get_client.return_value).block = PropertyMock(side_effect=ConnectionError("latest head unavailable"))
+        get_client.return_value.finalized_block = BLOCK
+        task_scheduler_factory().start()
+
+    attempt = TaskAttempt.objects.get(block_number=BLOCK)
+    assert (attempt.status, attempt.execution_result, RECEIVED_HINTS) == (
+        TaskAttempt.Status.SUCCESS,
+        "Processed block 1000",
+        [False],
+    )

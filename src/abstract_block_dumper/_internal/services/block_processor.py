@@ -29,11 +29,14 @@ class BaseBlockProcessor(Protocol):
         block_number: int,
         *,
         registry_items: Iterable[RegistryItem] | None = None,
+        head_block: int | None = None,
     ) -> None:
         """Process a single block - executes registered tasks for this block only."""
         ...
 
-    def process_registry_item(self, registry_item: RegistryItem, block_number: int) -> None:
+    def process_registry_item(
+        self, registry_item: RegistryItem, block_number: int, *, head_block: int | None = None
+    ) -> None:
         """Process a single registry item for a given block."""
         ...
 
@@ -54,12 +57,13 @@ class BlockProcessor:
         block_number: int,
         *,
         registry_items: Iterable[RegistryItem] | None = None,
+        head_block: int | None = None,
     ) -> None:
         """Process a single block - executes registered tasks for this block only."""
         items = registry_items if registry_items is not None else self.registry.get_functions()
         for registry_item in items:
             try:
-                self.process_registry_item(registry_item, block_number)
+                self.process_registry_item(registry_item, block_number, head_block=head_block)
             except Exception:
                 logger.exception(
                     "Error processing registry item",
@@ -67,15 +71,23 @@ class BlockProcessor:
                     block_number=block_number,
                 )
 
-    def process_registry_item(self, registry_item: RegistryItem, block_number: int) -> None:
+    def process_registry_item(
+        self, registry_item: RegistryItem, block_number: int, *, head_block: int | None = None
+    ) -> None:
+        head = block_number if head_block is None else head_block
         for args in registry_item.get_execution_args():
             try:
                 if not registry_item.match_condition(block_number, **args):
                     continue
+                use_archive = head - block_number > ARCHIVE_BLOCK_THRESHOLD
                 if registry_item.live_queue is not None:
-                    self.queue_executor.execute(registry_item, block_number, args, head_block=block_number)
+                    self.queue_executor.execute(
+                        registry_item, block_number, args, head_block=head, use_archive=use_archive
+                    )
                 else:
-                    self.executor.execute(registry_item, block_number, args, head_block=block_number)
+                    self.executor.execute(registry_item, block_number, args, head_block=head, use_archive=use_archive)
+                    if use_archive:
+                        increment_archive_network_usage()
             except ConditionEvaluationError as e:
                 logger.warning(
                     "Condition evaluation failed, skipping task",

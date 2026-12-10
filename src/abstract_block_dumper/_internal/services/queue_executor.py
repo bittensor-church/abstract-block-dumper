@@ -8,7 +8,7 @@ from django.utils import timezone
 import abstract_block_dumper._internal.dal.attempt_transitions as transitions
 from abstract_block_dumper._internal.dal.dumper_registry import dumper_registry
 from abstract_block_dumper._internal.dal.memory_registry import RegistryItem
-from abstract_block_dumper._internal.services.archive_network import record_archive_switch
+from abstract_block_dumper._internal.services.archive_network import ChainHead, record_archive_switch
 from abstract_block_dumper._internal.services.metrics import (
     increment_archive_network_usage,
     increment_tasks_submitted,
@@ -30,7 +30,7 @@ class QueueExecutor:
         *,
         use_archive: bool = False,
         queue: Queue | None = None,
-        head_block: int | None = None,
+        head_block: int | ChainHead | None = None,
     ) -> bool:
         """
         Record the attempt for `block_number` and send it to Celery, unless it already ran or runs.
@@ -39,9 +39,8 @@ class QueueExecutor:
         queue. An existing attempt keeps the policy it was first submitted under, if that
         still exists, whichever queue this submission names. `head_block`, the chain head the
         submission is made against, sets the give-up deadline of a queue with
-        `give_up_after_blocks`; an attempt already past it is given up instead of sent. From
-        it the attempt also records when its block needs the archive network. Returns whether
-        a message was sent.
+        `give_up_after_blocks`; an attempt already past it is given up instead of sent.
+        Only archive routing uses the estimated height. Returns whether a message was sent.
         """
         task_attempt, created = transitions.create_or_reopen(block_number, registry_item.executable_path, args)
         if not created and task_attempt.status != TaskAttempt.Status.PENDING:
@@ -56,7 +55,8 @@ class QueueExecutor:
         if not created:
             policy = dumper_registry.get_queue(task_attempt.dispatch_queue) or policy
 
-        if self._gave_up(registry_item, task_attempt, policy, head_block):
+        observed = head_block.observed if isinstance(head_block, ChainHead) else head_block
+        if self._gave_up(registry_item, task_attempt, policy, observed):
             return False
 
         # Persist the routing so retries — including ones recovered from the database
@@ -68,7 +68,7 @@ class QueueExecutor:
             block_number,
             registry_item.block_time_seconds,
             use_archive=use_archive,
-            head_block=head_block,
+            head_block=head_block.estimated if isinstance(head_block, ChainHead) else head_block,
         )
 
         task_kwargs = {

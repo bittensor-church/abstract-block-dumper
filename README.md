@@ -206,16 +206,7 @@ def process_multi_netuid_task(block_number: int, netuid: int):
   counter. Argument dicts must be JSON-serializable.
 - `celery_kwargs` apply both to the task declaration and to every submission; `args`,
   `kwargs` and `eta` in it are ignored at submission because the library sets them.
-- A function that declares `**kwargs` also receives `_use_archive_network`. `True` tells it to
-  read from the archive network, because a regular node may no longer hold a block that is
-  more than 300 behind the chain head. The scheduler knows the head when it sends a task and
-  records on the `TaskAttempt` when the block will get that old, assuming one block every 12
-  seconds (`block_time_seconds` of a `BlockDumper`). Every run, first or retry, compares that
-  time with the clock, so a block that got too old while its task waited is still read from
-  the archive network. The flag turns `True` 50 blocks early, at 251 blocks behind, in case
-  the head the scheduler knew was a few minutes old. A task attempt without a recorded time,
-  such as one left unfinished by a version that did not record it, gets `True` once it is
-  more than 10 blocks old.
+- A function that declares `**kwargs` also receives `_use_archive_network`. A regular node may have pruned state more than 300 blocks behind the latest head. The scheduler records when the block is expected to be 251 blocks behind, allowing a 50-block margin. It uses the latest observed height even for finalized tasks and their lookback, while only scheduling blocks up to the selected head. Every worker checks the recorded time on first execution and retry. This estimate assumes one block every 12 seconds (or the configured `BlockDumper.block_time_seconds`). During a prolonged chain stall it can select archive before a recent block reaches it. An attempt without a recorded time switches after ten nominal block intervals. A queue's `give_up_after_blocks` deadline is calculated from an observed height.
 - The return value is stored in `TaskAttempt.execution_result`, so it must be
   JSON-serializable.
 

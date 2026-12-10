@@ -28,7 +28,7 @@ import abstract_block_dumper._internal.dal.django_dal as abd_dal
 import abstract_block_dumper._internal.dal.queue_attempts as queue_attempts
 from abstract_block_dumper._internal.dal.dumper_registry import dumper_registry
 from abstract_block_dumper._internal.dal.memory_registry import BaseRegistry, task_registry
-from abstract_block_dumper._internal.services.archive_network import ARCHIVE_BLOCK_THRESHOLD
+from abstract_block_dumper._internal.services.archive_network import ARCHIVE_BLOCK_THRESHOLD, ChainHead
 from abstract_block_dumper._internal.services.metrics import record_task_lease_expired, record_task_recovered
 from abstract_block_dumper._internal.services.queue_executor import QueueExecutor, redispatch_queue
 from abstract_block_dumper._internal.services.recovery_settings import recovery_margin_seconds
@@ -43,7 +43,7 @@ class QueueReconciler:
         self.executor = executor
         self.registry = registry
 
-    def reconcile(self, *, stale_after_seconds: float | None, limit: int, head_block: int | None) -> int:
+    def reconcile(self, *, stale_after_seconds: float | None, limit: int, head_block: int | ChainHead | None) -> int:
         """
         Recover at most `limit` attempts, in the order the module docstring lists.
 
@@ -96,7 +96,7 @@ class QueueReconciler:
                 logger.exception("Failed to reconcile stuck task", task_id=task_id)
         return recovered
 
-    def _recover_expired_lease(self, task_id: int, head_block: int | None) -> bool:
+    def _recover_expired_lease(self, task_id: int, head_block: int | ChainHead | None) -> bool:
         task_attempt = TaskAttempt.objects.filter(id=task_id).first()
         if task_attempt is None:
             return False
@@ -134,7 +134,9 @@ class QueueReconciler:
         record_task_recovered(task_attempt.executable_path.split(".")[-1], TaskAttempt.Status.RUNNING)
         return True
 
-    def _recover_expired_message(self, task_id: int, ttl_windows: dict[str, float], head_block: int | None) -> bool:
+    def _recover_expired_message(
+        self, task_id: int, ttl_windows: dict[str, float], head_block: int | ChainHead | None
+    ) -> bool:
         task_attempt = TaskAttempt.objects.filter(id=task_id).first()
         if task_attempt is None:
             return False
@@ -166,7 +168,7 @@ class QueueReconciler:
         return True
 
     def _recover_stuck_task(
-        self, task_id: int, stale_before: datetime, ttl_queues: dict[str, float], head_block: int | None
+        self, task_id: int, stale_before: datetime, ttl_queues: dict[str, float], head_block: int | ChainHead | None
     ) -> bool:
         with transaction.atomic():
             # skip_locked: a row another sweep is recovering right now is left to it.
@@ -210,8 +212,9 @@ class QueueReconciler:
         return True
 
     @staticmethod
-    def _needs_archive(task_attempt: TaskAttempt, head_block: int | None) -> bool:
-        return head_block is not None and (head_block - task_attempt.block_number) > ARCHIVE_BLOCK_THRESHOLD
+    def _needs_archive(task_attempt: TaskAttempt, head_block: int | ChainHead | None) -> bool:
+        height = head_block.estimated if isinstance(head_block, ChainHead) else head_block
+        return height is not None and (height - task_attempt.block_number) > ARCHIVE_BLOCK_THRESHOLD
 
 
 def queue_reconciler_factory(registry: BaseRegistry | None = None) -> QueueReconciler:

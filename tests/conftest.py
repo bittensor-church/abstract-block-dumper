@@ -29,10 +29,12 @@ class MockedBlockProcessor:
         self.processed_registry_items: list[tuple[RegistryItem, int]] = []
         self.reconcile_calls: list[dict[str, Any]] = []
 
-    def process_block(self, block_number: int, *, registry_items=None) -> None:
+    def process_block(self, block_number: int, *, registry_items=None, head_block: int | None = None) -> None:
         self.processed_blocks.append(block_number)
 
-    def process_registry_item(self, registry_item: RegistryItem, block_number: int) -> None:
+    def process_registry_item(
+        self, registry_item: RegistryItem, block_number: int, *, head_block: int | None = None
+    ) -> None:
         self.processed_registry_items.append((registry_item, block_number))
 
     def reconcile_stuck_tasks(self, *, stale_after_seconds: float, limit: int, head_block: int | None) -> int:

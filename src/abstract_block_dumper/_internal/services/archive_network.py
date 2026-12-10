@@ -9,6 +9,8 @@ says how old a block is, the archive network is the safe choice: it holds every 
 the newest few.
 """
 
+from dataclasses import dataclass
+
 import abstract_block_dumper._internal.dal.attempt_transitions as transitions
 from abstract_block_dumper._internal.dal.memory_registry import RegistryItem
 from abstract_block_dumper._internal.services.metrics import increment_archive_network_usage
@@ -27,6 +29,14 @@ ARCHIVE_SWITCH_MARGIN_BLOCKS = 50
 # The archive network's head trails the chain head: by 0 to 2 blocks when measured on
 # finney. A block this recent may not be there yet, so it is not read from there on a guess.
 ARCHIVE_HEAD_LAG_BLOCKS = 10
+
+
+@dataclass(frozen=True)
+class ChainHead:
+    """Only the observed height can establish a block-age give-up deadline."""
+
+    observed: int | None
+    estimated: int
 
 
 def head_after(head_block: int, seconds: float, block_time_seconds: float) -> int:

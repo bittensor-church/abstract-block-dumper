@@ -10,9 +10,9 @@ from abstract_block_dumper._internal.dal.memory_registry import RegistryItem
 from abstract_block_dumper._internal.providers.bittensor_client import (
     BittensorConnectionClient,
 )
-from abstract_block_dumper._internal.services.archive_network import head_after
+from abstract_block_dumper._internal.services.archive_network import ChainHead, head_after
 from abstract_block_dumper._internal.services.block_processor import BaseBlockProcessor, block_processor_factory
-from abstract_block_dumper._internal.services.block_source import BlockSource
+from abstract_block_dumper._internal.services.block_source import LATEST_BLOCK_SOURCE, BlockSource
 from abstract_block_dumper._internal.services.metrics import (
     BlockProcessingTimer,
     increment_blocks_processed,
@@ -106,6 +106,8 @@ class TaskScheduler:
             (registry_item.block_time_seconds for registry_item in registry_functions),
             default=RegistryItem.block_time_seconds,
         )
+        read_latest = LATEST_BLOCK_SOURCE not in task_groups
+        poll_order = sorted(task_groups, key=lambda source: source.finalized)
         self.last_processed_blocks = {}
         for block_source, registry_items in task_groups.items():
             self._ensure_starting_block(block_source, registry_items)
@@ -122,8 +124,8 @@ class TaskScheduler:
         while self.is_running:
             try:
                 close_stale_connections()
-                for block_source, registry_items in task_groups.items():
-                    self._poll_block_source(block_source, registry_items)
+                for block_source in poll_order:
+                    self._poll_block_source(block_source, task_groups[block_source], read_latest=read_latest)
 
                 self._report_block_lag()
                 self._maybe_reconcile_stuck_tasks()
@@ -158,7 +160,9 @@ class TaskScheduler:
             return False
         return True
 
-    def _poll_block_source(self, block_source: BlockSource, registry_items: list[RegistryItem]) -> None:
+    def _poll_block_source(
+        self, block_source: BlockSource, registry_items: list[RegistryItem], *, read_latest: bool
+    ) -> None:
         """
         Advance one chain head by a single poll.
 
@@ -179,10 +183,18 @@ class TaskScheduler:
             if current_block <= self.last_processed_blocks[block_source]:
                 return
 
+            if read_latest:
+                # A finalized-only registry still needs the best head for archive routing.
+                try:
+                    self.observed_blocks[LATEST_BLOCK_SOURCE] = LATEST_BLOCK_SOURCE.get_block(self.bittensor_client)
+                    self.observed_at[LATEST_BLOCK_SOURCE] = time.monotonic()
+                except Exception:
+                    logger.warning("Could not read the latest head for finalized tasks", exc_info=True)
+            head = max(self.observed_blocks.values())
             with BlockProcessingTimer(mode="realtime", source=block_source.name):
-                self.block_processor.process_block(current_block, registry_items=registry_items)
+                self.block_processor.process_block(current_block, registry_items=registry_items, head_block=head)
 
-            self._fill_lookback(current_block, registry_items=registry_items)
+            self._fill_lookback(current_block, registry_items=registry_items, head_block=head)
 
             set_current_block("realtime", current_block, source=block_source.name)
             increment_blocks_processed("realtime", source=block_source.name)
@@ -232,10 +244,10 @@ class TaskScheduler:
             except Exception:
                 logger.exception("Block task queue check failed")
         if self.stale_task_timeout is not None:
-            self._recover_block_task_attempts(self.stale_task_timeout, head_block)
+            self._recover_block_task_attempts(self.stale_task_timeout, head_block.estimated if head_block else None)
         self._recover_block_dumper_attempts(head_block)
 
-    def _chain_head(self, now: float) -> int | None:
+    def _chain_head(self, now: float) -> ChainHead | None:
         """
         The chain head at `now`, or None before any block was observed.
 
@@ -245,10 +257,11 @@ class TaskScheduler:
         """
         if not self.observed_blocks:
             return None
-        return max(
+        estimated = max(
             head_after(block, now - self.observed_at[block_source], self.block_time_seconds)
             for block_source, block in self.observed_blocks.items()
         )
+        return ChainHead(max(self.observed_blocks.values()), estimated)
 
     def _recover_block_task_attempts(self, stale_after_seconds: float, head_block: int | None) -> None:
         try:
@@ -263,7 +276,7 @@ class TaskScheduler:
         if recovered:
             logger.info("Stuck task reconciliation completed", recovered=recovered, head_block=head_block)
 
-    def _recover_block_dumper_attempts(self, head_block: int | None) -> None:
+    def _recover_block_dumper_attempts(self, head_block: ChainHead | None) -> None:
         if self.queue_reconciler is None:
             return
         try:
@@ -290,6 +303,7 @@ class TaskScheduler:
         head: int,
         *,
         registry_items: list[RegistryItem] | None = None,
+        head_block: int | None = None,
     ) -> None:
         """
         Backfill the trailing lookback window for tasks that declare one.
@@ -314,7 +328,7 @@ class TaskScheduler:
 
             try:
                 submitted = self.window_backfiller.process_item_range(
-                    registry_item, from_block, to_block, head_block=head
+                    registry_item, from_block, to_block, head_block=head if head_block is None else head_block
                 )
                 if submitted:
                     logger.info(

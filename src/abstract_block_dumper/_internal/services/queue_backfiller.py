@@ -12,7 +12,7 @@ from typing import Any
 
 import abstract_block_dumper._internal.dal.django_dal as abd_dal
 from abstract_block_dumper._internal.dal.memory_registry import RegistryItem
-from abstract_block_dumper._internal.services.archive_network import ARCHIVE_BLOCK_THRESHOLD
+from abstract_block_dumper._internal.services.archive_network import ARCHIVE_BLOCK_THRESHOLD, ChainHead
 from abstract_block_dumper._internal.services.queue_executor import QueueExecutor
 from abstract_block_dumper._internal.services.throttle import ThrottleGate
 from abstract_block_dumper._internal.services.utils import serialize_args
@@ -31,7 +31,7 @@ class QueueBackfiller:
         block_number: int,
         args: dict[str, Any],
         executed_blocks: set[int],
-        head_block: int | Callable[[], int],
+        head_block: int | Callable[[], int | ChainHead],
         gate: ThrottleGate | None = None,
     ) -> bool:
         """
@@ -57,7 +57,8 @@ class QueueBackfiller:
             return False
 
         head = head_block() if callable(head_block) else head_block
-        use_archive = (head - block_number) > self.archive_threshold
+        archive_height = head.estimated if isinstance(head, ChainHead) else head
+        use_archive = (archive_height - block_number) > self.archive_threshold
 
         execute_kwargs: dict[str, Any] = {"use_archive": use_archive, "head_block": head}
         if registry_item.backfill_queue is not None:
