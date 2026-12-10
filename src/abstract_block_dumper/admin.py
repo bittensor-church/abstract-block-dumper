@@ -37,6 +37,7 @@ class TaskAttemptAdmin(admin.ModelAdmin):
         "last_attempted_at",
         "attempt_count",
         "next_retry_at",
+        "archive_after",
         "created_at",
         "updated_at",
     ]
@@ -69,6 +70,7 @@ class TaskAttemptAdmin(admin.ModelAdmin):
                     "last_attempted_at",
                     "attempt_count",
                     "next_retry_at",
+                    "archive_after",
                 )
             },
         ),
