@@ -9,6 +9,7 @@ from django.utils import timezone
 import abstract_block_dumper._internal.dal.django_dal as abd_dal
 from abstract_block_dumper._internal.dal.memory_registry import BaseRegistry, RegistryItem, task_registry
 from abstract_block_dumper._internal.exceptions import ConditionEvaluationError
+from abstract_block_dumper._internal.services.archive_network import on_archive_network
 from abstract_block_dumper._internal.services.executor import CeleryExecutor
 from abstract_block_dumper._internal.services.metrics import increment_archive_network_usage, record_task_recovered
 from abstract_block_dumper._internal.services.queue_executor import QueueExecutor
@@ -102,8 +103,8 @@ class BlockProcessor:
             stale_after_seconds: How long an attempt may sit without progress before it
                 counts as stuck.
             limit: Maximum number of attempts to re-dispatch in this call.
-            head_block: Current chain head, used to decide whether the re-dispatched block
-                needs the archive network. None means unknown, i.e. never archive.
+            head_block: Current chain head; a re-dispatched block too far behind it reads
+                the archive network. So does any block sure to be there, whatever the head.
 
         Returns:
             The number of attempts re-dispatched.
@@ -142,7 +143,12 @@ class BlockProcessor:
             # up again one timeout later rather than on every sweep.
             abd_dal.reset_to_pending(task_attempt)
 
-        use_archive = head_block is not None and (head_block - task_attempt.block_number) > ARCHIVE_BLOCK_THRESHOLD
+        too_old_for_a_regular_node = (
+            head_block is not None and (head_block - task_attempt.block_number) > ARCHIVE_BLOCK_THRESHOLD
+        )
+        use_archive = too_old_for_a_regular_node or on_archive_network(
+            task_attempt, timezone.now(), registry_item.block_time_seconds
+        )
         if use_archive:
             increment_archive_network_usage()
         queue = task_attempt.celery_queue_override

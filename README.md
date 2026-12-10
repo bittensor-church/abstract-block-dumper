@@ -206,8 +206,14 @@ def process_multi_netuid_task(block_number: int, netuid: int):
   counter. Argument dicts must be JSON-serializable.
 - `celery_kwargs` apply both to the task declaration and to every submission; `args`,
   `kwargs` and `eta` in it are ignored at submission because the library sets them.
-- A function that declares `**kwargs` also receives `_use_archive_network`, which is `True`
-  for blocks more than 300 behind the chain head.
+- A function that declares `**kwargs` also receives `_use_archive_network`. `True` tells it to
+  read from the archive network. A first submission sets it for a block more than 300 behind
+  the chain head, which a regular node may no longer hold. A retry sets it as well, and so
+  does a re-dispatch by the stuck-task sweep: the block may have got that old in the
+  meantime, and the archive network holds every block but the newest few. The exception is an
+  attempt less than 10 blocks old (2 minutes at 12 seconds per block, or at the
+  `block_time_seconds` of a `BlockDumper`), whose block may not have reached the archive
+  network yet; it keeps the flag it was sent with.
 - The return value is stored in `TaskAttempt.execution_result`, so it must be
   JSON-serializable.
 
@@ -470,11 +476,11 @@ stuck when its last expected activity is older than
 - in both cases, `attempt_count` is still below `BLOCK_DUMPER_MAX_ATTEMPTS`.
 
 Each stuck attempt is reset to `PENDING` and re-dispatched through the normal executor on the
-queue recorded at its original submission, with the archive-network hint recomputed from the
-current head. A re-dispatch does not consume an attempt. Attempts a worker is executing right
-now hold their row lock and are skipped. Re-dispatching a message that was merely slow is
-harmless: the worker takes the row lock and only runs attempts that are still `PENDING`, so a
-duplicate either finds the row locked or already finished.
+queue recorded at its original submission. Like a retry, it reads the archive network (see
+`_use_archive_network` above). A re-dispatch does not consume an attempt. Attempts a worker
+is executing right now hold their row lock and are skipped. Re-dispatching a message that was
+merely slow is harmless: the worker takes the row lock and only runs attempts that are still
+`PENDING`, so a duplicate either finds the row locked or already finished.
 
 Each recovery is logged at WARNING and counted in the
 `block_dumper_tasks_recovered_total{task_name,previous_status}` Prometheus counter. Tune the

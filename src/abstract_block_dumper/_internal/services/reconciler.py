@@ -27,8 +27,8 @@ import abstract_block_dumper._internal.dal.attempt_transitions as transitions
 import abstract_block_dumper._internal.dal.django_dal as abd_dal
 import abstract_block_dumper._internal.dal.queue_attempts as queue_attempts
 from abstract_block_dumper._internal.dal.dumper_registry import dumper_registry
-from abstract_block_dumper._internal.dal.memory_registry import BaseRegistry, task_registry
-from abstract_block_dumper._internal.services.archive_network import ARCHIVE_BLOCK_THRESHOLD
+from abstract_block_dumper._internal.dal.memory_registry import BaseRegistry, RegistryItem, task_registry
+from abstract_block_dumper._internal.services.archive_network import ARCHIVE_BLOCK_THRESHOLD, on_archive_network
 from abstract_block_dumper._internal.services.metrics import record_task_lease_expired, record_task_recovered
 from abstract_block_dumper._internal.services.queue_executor import QueueExecutor, redispatch_queue
 from abstract_block_dumper._internal.services.recovery_settings import recovery_margin_seconds
@@ -51,8 +51,8 @@ class QueueReconciler:
             stale_after_seconds: How long an attempt without a lease may sit without
                 progress before it counts as stuck. None skips stuck attempts.
             limit: Maximum number of attempts to handle in this call.
-            head_block: Current chain head, used to decide whether a re-dispatched block
-                needs the archive network. None means unknown, i.e. never archive.
+            head_block: Current chain head; a re-dispatched block too far behind it reads
+                the archive network. So does any block sure to be there, whatever the head.
 
         Returns:
             The number of attempts re-dispatched.
@@ -128,7 +128,7 @@ class QueueReconciler:
             )
             return False
         if not self.executor.dispatch_retry(
-            registry_item, task_attempt, use_archive=self._needs_archive(task_attempt, head_block)
+            registry_item, task_attempt, use_archive=self._needs_archive(registry_item, task_attempt, head_block)
         ):
             return False
         record_task_recovered(task_attempt.executable_path.split(".")[-1], TaskAttempt.Status.RUNNING)
@@ -142,7 +142,7 @@ class QueueReconciler:
         if registry_item is None or not transitions.claim_expired_message(task_id, ttl_windows):
             return False
 
-        use_archive = self._needs_archive(task_attempt, head_block)
+        use_archive = self._needs_archive(registry_item, task_attempt, head_block)
         sent = self.executor.execute(
             registry_item,
             task_attempt.block_number,
@@ -183,7 +183,7 @@ class QueueReconciler:
             # up again one timeout later rather than on every sweep.
             abd_dal.reset_to_pending(task_attempt)
 
-        use_archive = self._needs_archive(task_attempt, head_block)
+        use_archive = self._needs_archive(registry_item, task_attempt, head_block)
         queue = redispatch_queue(registry_item, task_attempt)
         sent = self.executor.execute(
             registry_item,
@@ -210,8 +210,10 @@ class QueueReconciler:
         return True
 
     @staticmethod
-    def _needs_archive(task_attempt: TaskAttempt, head_block: int | None) -> bool:
-        return head_block is not None and (head_block - task_attempt.block_number) > ARCHIVE_BLOCK_THRESHOLD
+    def _needs_archive(registry_item: RegistryItem, task_attempt: TaskAttempt, head_block: int | None) -> bool:
+        if head_block is not None and (head_block - task_attempt.block_number) > ARCHIVE_BLOCK_THRESHOLD:
+            return True
+        return on_archive_network(task_attempt, timezone.now(), registry_item.block_time_seconds)
 
 
 def queue_reconciler_factory(registry: BaseRegistry | None = None) -> QueueReconciler:

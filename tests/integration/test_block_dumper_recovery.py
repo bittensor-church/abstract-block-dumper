@@ -178,7 +178,8 @@ def test_expired_lease_on_a_queue_no_longer_defined_is_retried_on_the_backfill_q
 
     assert recovered == 1
     mock_apply_async.assert_called_once_with(
-        kwargs={"block_number": 1000},
+        # The block is on the archive network by the time the retry runs.
+        kwargs={"block_number": 1000, "_use_archive_network": True},
         # BLOCK_TASK_RETRY_BACKOFF ** 1 minutes: the attempt had no policy when its lease passed.
         eta=NOW + timedelta(minutes=2),
         queue=BACKFILL.name,

@@ -8,7 +8,7 @@ from django.utils import timezone
 import abstract_block_dumper._internal.dal.attempt_transitions as transitions
 from abstract_block_dumper._internal.dal.dumper_registry import dumper_registry
 from abstract_block_dumper._internal.dal.memory_registry import RegistryItem
-from abstract_block_dumper._internal.services.archive_network import ARCHIVE_BLOCK_THRESHOLD
+from abstract_block_dumper._internal.services.archive_network import on_archive_network
 from abstract_block_dumper._internal.services.metrics import (
     increment_archive_network_usage,
     increment_tasks_submitted,
@@ -113,10 +113,10 @@ class QueueExecutor:
         """
         Send the retry of a FAILED attempt, due at its `next_retry_at`.
 
-        The retry goes to the queue `redispatch_queue` picks. It carries the archive hint when
-        `use_archive` asks for it or when the attempt has aged past the archive threshold while
-        retrying. Returns False, and sends nothing, when the attempt has no retry time, is no
-        longer FAILED or was given up.
+        The retry goes to the queue `redispatch_queue` picks. It reads the archive network when
+        `use_archive` asks for it or when the attempt's block is sure to be there by the time
+        the retry runs. Returns False, and sends nothing, when the attempt has no retry time, is
+        no longer FAILED or was given up.
         """
         if not task_attempt.next_retry_at:
             logger.error(
@@ -131,7 +131,9 @@ class QueueExecutor:
         if not transitions.requeue_for_retry(task_attempt.id, queue=policy.name):
             logger.warning("Not sending retry of a task attempt no longer waiting for one", task_id=task_attempt.id)
             return False
-        use_archive = use_archive or _aged_past_archive_threshold(registry_item, task_attempt)
+        use_archive = use_archive or on_archive_network(
+            task_attempt, task_attempt.next_retry_at, registry_item.block_time_seconds
+        )
 
         task_kwargs: dict[str, Any] = {"block_number": task_attempt.block_number, **task_attempt.args_dict}
         if use_archive:
@@ -169,18 +171,6 @@ class QueueExecutor:
         task_attempt.refresh_from_db()
         report_given_up(task_attempt)
         return True
-
-
-def _aged_past_archive_threshold(registry_item: RegistryItem, task_attempt: TaskAttempt) -> bool:
-    """
-    Whether more blocks than the archive threshold were produced since the attempt was created.
-
-    The worker sending a retry knows no chain head, only the hint of the failed message, which
-    goes stale while an attempt keeps retrying. Counting from the attempt's creation errs on the
-    late side for a block that was already behind the head then.
-    """
-    age_seconds = (timezone.now() - task_attempt.created_at).total_seconds()
-    return age_seconds / registry_item.block_time_seconds > ARCHIVE_BLOCK_THRESHOLD
 
 
 def redispatch_queue(registry_item: RegistryItem, task_attempt: TaskAttempt) -> Queue:
