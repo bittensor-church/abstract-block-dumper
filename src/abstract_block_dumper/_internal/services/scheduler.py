@@ -10,6 +10,7 @@ from abstract_block_dumper._internal.dal.memory_registry import RegistryItem
 from abstract_block_dumper._internal.providers.bittensor_client import (
     BittensorConnectionClient,
 )
+from abstract_block_dumper._internal.services.archive_network import head_after
 from abstract_block_dumper._internal.services.block_processor import BaseBlockProcessor, block_processor_factory
 from abstract_block_dumper._internal.services.block_source import BlockSource
 from abstract_block_dumper._internal.services.metrics import (
@@ -83,6 +84,8 @@ class TaskScheduler:
         self.state_resolver = state_resolver
         self.last_processed_blocks: dict[BlockSource, int] = {}
         self.observed_blocks: dict[BlockSource, int] = {}
+        self.observed_at: dict[BlockSource, float] = {}
+        self.block_time_seconds: float = RegistryItem.block_time_seconds
         self.is_running = False
         self.window_backfiller = window_backfiller
         self.lookback_enabled = lookback_enabled
@@ -99,6 +102,10 @@ class TaskScheduler:
         registry_functions = self.block_processor.registry.get_functions()
         registered_tasks_count = len(registry_functions)
         task_groups = self._group_by_block_source(registry_functions)
+        self.block_time_seconds = min(
+            (registry_item.block_time_seconds for registry_item in registry_functions),
+            default=RegistryItem.block_time_seconds,
+        )
         self.last_processed_blocks = {}
         for block_source, registry_items in task_groups.items():
             self._ensure_starting_block(block_source, registry_items)
@@ -167,6 +174,7 @@ class TaskScheduler:
         try:
             current_block = block_source.get_block(self.bittensor_client)
             self.observed_blocks[block_source] = current_block
+            self.observed_at[block_source] = time.monotonic()
 
             if current_block <= self.last_processed_blocks[block_source]:
                 return
@@ -217,7 +225,7 @@ class TaskScheduler:
             return
         self._last_reconcile_at = now
 
-        head_block = max(self.observed_blocks.values()) if self.observed_blocks else None
+        head_block = self._chain_head(now)
         if self.queue_monitor is not None:
             try:
                 self.queue_monitor.check()
@@ -226,6 +234,21 @@ class TaskScheduler:
         if self.stale_task_timeout is not None:
             self._recover_block_task_attempts(self.stale_task_timeout, head_block)
         self._recover_block_dumper_attempts(head_block)
+
+    def _chain_head(self, now: float) -> int | None:
+        """
+        The chain head at `now`, or None before any block was observed.
+
+        A head whose reads keep failing was observed a while ago. It is moved on by the
+        blocks the chain has produced since, so that the sweep does not take an old block
+        for a recent one.
+        """
+        if not self.observed_blocks:
+            return None
+        return max(
+            head_after(block, now - self.observed_at[block_source], self.block_time_seconds)
+            for block_source, block in self.observed_blocks.items()
+        )
 
     def _recover_block_task_attempts(self, stale_after_seconds: float, head_block: int | None) -> None:
         try:

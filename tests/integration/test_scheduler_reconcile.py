@@ -100,6 +100,19 @@ def test_sweep_receives_the_highest_observed_head():
 
 
 @pytest.mark.django_db
+def test_sweep_head_moves_on_while_the_chain_cannot_be_read():
+    """A head last read 20 minutes ago is 100 blocks behind the chain; the sweep must not measure against it."""
+    block_task(_tick_task)
+    scheduler, processor = _make_scheduler(sweep_interval=60)
+    scheduler.bittensor_client.get_block.side_effect = [101, ConnectionError("connection lost")]
+
+    # Ticks at t=1000 (head 101 read) and t=2200 (the read fails).
+    _run_ticks(scheduler, count=2, seconds_per_tick=1200)
+
+    assert [call["head_block"] for call in processor.reconcile_calls] == [101, 201]
+
+
+@pytest.mark.django_db
 def test_a_failing_sweep_does_not_stop_polling():
     block_task(_tick_task)
     scheduler, processor = _make_scheduler(heads=[101, 102], sweep_interval=60)

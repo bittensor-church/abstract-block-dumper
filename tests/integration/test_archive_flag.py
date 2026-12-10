@@ -9,7 +9,7 @@ retries alike, without asking the chain.
 """
 
 from datetime import UTC, datetime, timedelta
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 import pytest
 from django.utils import timezone
@@ -210,6 +210,41 @@ def test_long_backfill_of_a_block_task_measures_each_block_against_a_fresh_head(
     ]
 
 
+@pytest.mark.django_db
+@patch("abstract_block_dumper._internal.services.utils.get_bittensor_client")
+def test_backfill_that_cannot_read_the_head_moves_its_last_known_head_on(mock_get_bittensor_client):
+    """A head read 41 minutes ago is 205 blocks behind the chain; block 1001 is 304 behind by now, not 99."""
+    chain = mock_get_bittensor_client.return_value
+    reads = {"failing": False}
+
+    def read_head():
+        if reads["failing"]:
+            msg = "connection lost"
+            raise ConnectionError(msg)
+        return 1100
+
+    type(chain).block = PropertyMock(side_effect=read_head)
+    celery_task, _ = _block_task(archive_aware_task)
+    scheduler = backfill_scheduler_factory(from_block=1000, to_block=1001, rate_limit=1)
+
+    with freeze_time(NOW) as frozen:
+
+        def the_connection_drops_while_the_backfill_waits(_seconds):
+            reads["failing"] = True
+            frozen.tick(timedelta(seconds=205 * 12))
+
+        with (
+            patch.object(celery_task, "apply_async") as apply_async,
+            patch(BACKFILL_SLEEP, side_effect=the_connection_drops_while_the_backfill_waits),
+        ):
+            scheduler.start()
+
+    assert [call.kwargs["kwargs"] for call in apply_async.call_args_list] == [
+        {"block_number": 1000, "_use_archive_network": False},
+        {"block_number": 1001, "_use_archive_network": True},
+    ]
+
+
 # --- running a @block_task ---------------------------------------------------------------
 
 
@@ -275,11 +310,16 @@ def test_retry_of_a_run_on_the_archive_network_is_sent_with_the_flag():
 @pytest.mark.django_db
 @pytest.mark.parametrize(
     ("age_seconds", "expected_hint"),
-    [(2990, False), (3030, True)],
-    ids=["younger than 251 blocks", "older than 251 blocks"],
+    [(100, False), (140, True)],
+    ids=["created less than 10 blocks ago", "created more than 10 blocks ago"],
 )
-def test_attempt_without_a_recorded_time_is_measured_from_its_creation(age_seconds, expected_hint):
-    """Such an attempt predates the upgrade or was sent while no chain head was known."""
+def test_attempt_without_a_recorded_time_reads_the_archive_network_unless_just_created(age_seconds, expected_hint):
+    """
+    Such an attempt predates the upgrade or was sent while no chain head was known.
+
+    Nothing says how old its block is, and the archive network holds every block except
+    the newest few, which only a task created moments ago can be for.
+    """
     celery_task, _ = _block_task(archive_aware_task)
     _attempt(archive_aware_task)
     TaskAttempt.objects.filter(block_number=BLOCK).update(created_at=timezone.now() - timedelta(seconds=age_seconds))
@@ -342,10 +382,12 @@ def test_block_dumper_retry_of_a_block_that_got_too_old_between_attempts_reads_t
 @pytest.mark.django_db
 @pytest.mark.parametrize(
     ("age_seconds", "expected_hint"),
-    [(1490, False), (1520, True)],
-    ids=["younger than 251 blocks", "older than 251 blocks"],
+    [(50, False), (70, True)],
+    ids=["created less than 10 blocks ago", "created more than 10 blocks ago"],
 )
-def test_block_dumper_attempt_without_a_recorded_time_is_measured_from_its_creation(dumper, age_seconds, expected_hint):
+def test_block_dumper_attempt_without_a_recorded_time_reads_the_archive_network_unless_just_created(
+    dumper, age_seconds, expected_hint
+):
     celery_task, _ = _dumper_task(dumper, archive_aware_task)
     _attempt(archive_aware_task)
     TaskAttempt.objects.filter(block_number=BLOCK).update(created_at=timezone.now() - timedelta(seconds=age_seconds))

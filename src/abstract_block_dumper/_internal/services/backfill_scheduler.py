@@ -16,6 +16,7 @@ import structlog
 import abstract_block_dumper._internal.dal.django_dal as abd_dal
 import abstract_block_dumper._internal.services.utils as abd_utils
 from abstract_block_dumper._internal.dal.db_connections import close_stale_connections
+from abstract_block_dumper._internal.services.archive_network import head_after
 from abstract_block_dumper._internal.services.block_processor import BaseBlockProcessor, block_processor_factory
 from abstract_block_dumper._internal.services.block_source import LATEST_BLOCK_SOURCE
 from abstract_block_dumper._internal.services.metrics import (
@@ -96,9 +97,10 @@ class BackfillScheduler:
         self.is_running = False
         self._subtensor: bt.Subtensor | None = None
         self._current_head_cache: int | None = None
-        # BlockDumper blocks are measured against a head refreshed while the backfill runs.
+        # Blocks are measured against a head refreshed while the backfill runs.
         self._dumper_head_cache: int | None = None
         self._dumper_head_read_at: float | None = None
+        self._dumper_head_refresh_tried_at: float | None = None
 
     @property
     def subtensor(self) -> bt.Subtensor:
@@ -115,28 +117,32 @@ class BackfillScheduler:
         blocks_behind = self._current_head_cache - block_number
         return ARCHIVE_NETWORK if blocks_behind > ARCHIVE_BLOCK_THRESHOLD else self.network
 
-    def _latest_dumper_head(self, block_number: int) -> int:
+    def _latest_dumper_head(self, block_number: int, block_time_seconds: float) -> int:
         """
         The chain head to measure a block against, read at most every `HEAD_REFRESH_SECONDS`.
 
         A rate limit or waiting for room in a throttled queue can stretch a backfill over
         hours, far enough for the head to move a block past the archive threshold. A failed
-        read keeps the last known
-        head and is not repeated until the next refresh. With no head known at all, the block
-        itself stands in, which makes its distance 0: never archive.
+        read is not repeated until the next refresh. The last head read is moved on by the
+        blocks the chain has produced since, so it stays right however long the reads keep
+        failing. With no head known at all, the block itself stands in, which makes its
+        distance 0: never archive.
         """
-        now = time.monotonic()
-        if self._dumper_head_read_at is None or now - self._dumper_head_read_at >= HEAD_REFRESH_SECONDS:
-            self._dumper_head_read_at = now
+        tried_at = self._dumper_head_refresh_tried_at
+        if tried_at is None or time.monotonic() - tried_at >= HEAD_REFRESH_SECONDS:
+            self._dumper_head_refresh_tried_at = time.monotonic()
             try:
                 self._dumper_head_cache = self.subtensor.block
+                self._dumper_head_read_at = time.monotonic()
             except Exception:
                 logger.warning(
-                    "Failed to read the chain head; using the last known head",
+                    "Failed to read the chain head; estimating it from the last known head",
                     last_known_head=self._dumper_head_cache,
                     exc_info=True,
                 )
-        return self._dumper_head_cache if self._dumper_head_cache is not None else block_number
+        if self._dumper_head_cache is None or self._dumper_head_read_at is None:
+            return block_number
+        return head_after(self._dumper_head_cache, time.monotonic() - self._dumper_head_read_at, block_time_seconds)
 
     def start(self) -> DryRunStats | None:
         """
@@ -151,7 +157,7 @@ class BackfillScheduler:
         # Refresh current head for accurate archive network decisions
         self._current_head_cache = self.subtensor.block
         self._dumper_head_cache = self._current_head_cache
-        self._dumper_head_read_at = time.monotonic()
+        self._dumper_head_read_at = self._dumper_head_refresh_tried_at = time.monotonic()
 
         total_blocks = self.to_block - self.from_block + 1
         network_type = self._get_network_type_for_block(self.from_block)
@@ -387,7 +393,7 @@ class BackfillScheduler:
                         block_number,
                         args,
                         executed_blocks,
-                        head_block=lambda: self._latest_dumper_head(block_number),
+                        head_block=lambda: self._latest_dumper_head(block_number, registry_item.block_time_seconds),
                         gate=self.throttle_gate,
                     )
                 else:
@@ -396,7 +402,7 @@ class BackfillScheduler:
                         block_number,
                         args,
                         executed_blocks,
-                        head_block=self._latest_dumper_head(block_number),
+                        head_block=self._latest_dumper_head(block_number, registry_item.block_time_seconds),
                     )
             except Exception:
                 logger.exception(

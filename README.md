@@ -213,7 +213,9 @@ def process_multi_netuid_task(block_number: int, netuid: int):
   seconds (`block_time_seconds` of a `BlockDumper`). Every run, first or retry, compares that
   time with the clock, so a block that got too old while its task waited is still read from
   the archive network. The flag turns `True` 50 blocks early, at 251 blocks behind, in case
-  the head the scheduler knew was a few minutes old.
+  the head the scheduler knew was a few minutes old. A task attempt without a recorded time,
+  such as one left unfinished by a version that did not record it, gets `True` once it is
+  more than 10 blocks old.
 - The return value is stored in `TaskAttempt.execution_result`, so it must be
   JSON-serializable.
 
