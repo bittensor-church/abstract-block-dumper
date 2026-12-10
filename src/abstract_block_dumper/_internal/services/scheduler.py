@@ -320,12 +320,15 @@ def task_scheduler_factory(network: str | None = None) -> TaskScheduler:
 
     Args:
         network (str | None): Bittensor network name. If None, it is read from the
-            ``BITTENSOR_NETWORK`` Django setting, falling back to "finney".
+            ``BITTENSOR_NETWORK`` Django setting, falling back to "finney", together with
+            the ``BITTENSOR_FALLBACK_ENDPOINTS`` setting that lists that network's fallbacks.
 
     """
+    fallback_endpoints = None
     if network is None:
         network = getattr(settings, "BITTENSOR_NETWORK", "finney")
-    bittensor_client = BittensorConnectionClient(network=network)
+        fallback_endpoints = getattr(settings, "BITTENSOR_FALLBACK_ENDPOINTS", None)
+    bittensor_client = BittensorConnectionClient(network=network, fallback_endpoints=fallback_endpoints)
     state_resolver = DefaultBlockStateResolver(bittensor_client=bittensor_client)
     block_processor = block_processor_factory()
     stale_task_timeout, stale_task_sweep_interval, stale_task_batch_size = stale_task_settings()

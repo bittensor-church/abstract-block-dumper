@@ -32,6 +32,46 @@ def test_factory_explicit_network_overrides_setting(mock_get_bittensor_client):
 
 @pytest.mark.django_db
 @patch("abstract_block_dumper._internal.services.utils.get_bittensor_client")
+def test_factory_connects_with_the_fallback_endpoints_setting(mock_get_bittensor_client):
+    mock_get_bittensor_client.return_value.block = 100
+    fallback_endpoints = ["wss://fallback-one.example:443", "wss://fallback-two.example:443"]
+
+    with override_settings(
+        BITTENSOR_NETWORK="wss://primary.example:443", BITTENSOR_FALLBACK_ENDPOINTS=fallback_endpoints
+    ):
+        scheduler = task_scheduler_factory()
+    scheduler.bittensor_client.get_block()
+
+    mock_get_bittensor_client.assert_called_once_with("wss://primary.example:443", fallback_endpoints)
+
+
+@pytest.mark.django_db
+@patch("abstract_block_dumper._internal.services.utils.get_bittensor_client")
+def test_factory_leaves_fallback_endpoints_to_the_sdk_when_unset(mock_get_bittensor_client):
+    mock_get_bittensor_client.return_value.block = 100
+
+    with override_settings(BITTENSOR_NETWORK="finney"):
+        scheduler = task_scheduler_factory()
+    scheduler.bittensor_client.get_block()
+
+    mock_get_bittensor_client.assert_called_once_with("finney", None)
+
+
+@pytest.mark.django_db
+@patch("abstract_block_dumper._internal.services.utils.get_bittensor_client")
+def test_factory_explicit_network_ignores_the_fallback_endpoints_setting(mock_get_bittensor_client):
+    """The fallback endpoints setting lists BITTENSOR_NETWORK's endpoints, not another network's."""
+    mock_get_bittensor_client.return_value.block = 100
+
+    with override_settings(BITTENSOR_FALLBACK_ENDPOINTS=["wss://fallback.example:443"]):
+        scheduler = task_scheduler_factory(network="explicit")
+    scheduler.bittensor_client.get_block()
+
+    mock_get_bittensor_client.assert_called_once_with("explicit", None)
+
+
+@pytest.mark.django_db
+@patch("abstract_block_dumper._internal.services.utils.get_bittensor_client")
 def test_factory_uses_the_default_stuck_task_sweep_settings(mock_get_bittensor_client):
     mock_get_bittensor_client.return_value.block = 100
 
