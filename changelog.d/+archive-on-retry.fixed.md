@@ -1,0 +1,1 @@
+Retries preserve the archive hint and switch to the archive network once the attempt reaches 10 block intervals at its retry time. Stuck-task recovery also uses attempt age when the chain head is unknown. Long `@block_task` backfills now refresh the head every minute, as `BlockDumper` backfills already did.

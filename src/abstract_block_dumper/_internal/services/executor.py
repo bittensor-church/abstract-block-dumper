@@ -1,13 +1,32 @@
+from datetime import datetime
 from typing import Any
 
 import structlog
 
 import abstract_block_dumper._internal.dal.django_dal as abd_dal
 from abstract_block_dumper._internal.dal.memory_registry import RegistryItem
-from abstract_block_dumper._internal.services.metrics import increment_tasks_submitted
+from abstract_block_dumper._internal.services.archive_network import needs_archive_on_resend
+from abstract_block_dumper._internal.services.metrics import (
+    increment_archive_network_usage,
+    increment_tasks_submitted,
+    record_task_retry,
+)
 from abstract_block_dumper.models import TaskAttempt
 
 logger = structlog.get_logger(__name__)
+
+
+def send_retry(item: RegistryItem, attempt: TaskAttempt, *, eta: datetime, use_archive: bool, **options: Any) -> None:
+    """Publish the retry with its archive hint and record the successful send."""
+    use_archive = use_archive or needs_archive_on_resend(attempt, item.block_time_seconds, at=eta)
+    kwargs = {"block_number": attempt.block_number, **attempt.args_dict}
+    if use_archive:
+        kwargs["_use_archive_network"] = True
+
+    item.function.apply_async(kwargs=kwargs, eta=eta, **options)
+    record_task_retry(attempt.executable_path.split(".")[-1])
+    if use_archive:
+        increment_archive_network_usage()
 
 
 class CeleryExecutor:

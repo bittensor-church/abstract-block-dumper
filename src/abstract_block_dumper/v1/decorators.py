@@ -12,24 +12,18 @@ import abstract_block_dumper._internal.services.utils as abd_utils
 from abstract_block_dumper._internal.dal.memory_registry import RegistryItem, task_registry
 from abstract_block_dumper._internal.exceptions import CeleryTaskLockedError
 from abstract_block_dumper._internal.services.block_source import FINALIZED_BLOCK_SOURCE, LATEST_BLOCK_SOURCE
+from abstract_block_dumper._internal.services.executor import send_retry
 from abstract_block_dumper._internal.services.metrics import (
     observe_task_execution_time,
     record_task_execution,
-    record_task_retry,
 )
 from abstract_block_dumper.models import TaskAttempt
 
 logger = structlog.get_logger(__name__)
 
 
-def schedule_retry(task_attempt: TaskAttempt) -> None:
-    """
-    Schedule a retry for a failed task by calling the decorated Celery task directly.
-
-    Task must already be in FAILED state with next_retry_at set by mark_failed()
-
-    The retry reuses the exact queue override recorded on the original submission.
-    """
+def schedule_retry(task_attempt: TaskAttempt, *, use_archive: bool = False) -> None:
+    """Requeue a failed decorated task using its original queue override."""
     if not task_attempt.next_retry_at:
         logger.error(
             "Cannot schedule retry without next_retry_at",
@@ -65,21 +59,8 @@ def schedule_retry(task_attempt: TaskAttempt) -> None:
         )
         return
 
-    apply_async_kwargs: dict[str, Any] = {
-        "kwargs": {
-            "block_number": task_attempt.block_number,
-            **task_attempt.args_dict,
-        },
-        "eta": task_attempt.next_retry_at,
-    }
-    if queue is not None:
-        apply_async_kwargs["queue"] = queue
-
-    celery_task.function.apply_async(**apply_async_kwargs)
-
-    # Record retry metric
-    task_name = task_attempt.executable_path.split(".")[-1]
-    record_task_retry(task_name)
+    options = {"queue": queue} if queue is not None else {}
+    send_retry(celery_task, task_attempt, eta=task_attempt.next_retry_at, use_archive=use_archive, **options)
 
 
 def _celery_task_wrapper(
@@ -185,7 +166,7 @@ def _celery_task_wrapper(
     # Schedule retry after transaction commits:
     if abd_dal.task_can_retry(task_attempt):
         try:
-            schedule_retry(task_attempt)
+            schedule_retry(task_attempt, use_archive=bool(use_archive_network))
         except Exception:
             logger.exception(
                 "Failed to schedule retry",

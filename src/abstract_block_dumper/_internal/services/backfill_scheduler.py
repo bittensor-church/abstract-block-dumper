@@ -46,7 +46,7 @@ ARCHIVE_NETWORK = "archive"
 # Memory cleanup interval (every N blocks)
 MEMORY_CLEANUP_INTERVAL = 1000
 
-# How old the chain head a running backfill measures BlockDumper blocks against may get.
+# Refresh the chain head during long backfills.
 HEAD_REFRESH_SECONDS = 60
 
 
@@ -96,9 +96,7 @@ class BackfillScheduler:
         self.is_running = False
         self._subtensor: bt.Subtensor | None = None
         self._current_head_cache: int | None = None
-        # BlockDumper blocks are measured against a head refreshed while the backfill runs.
-        self._dumper_head_cache: int | None = None
-        self._dumper_head_read_at: float | None = None
+        self._head_read_at: float | None = None
 
     @property
     def subtensor(self) -> bt.Subtensor:
@@ -115,27 +113,20 @@ class BackfillScheduler:
         blocks_behind = self._current_head_cache - block_number
         return ARCHIVE_NETWORK if blocks_behind > ARCHIVE_BLOCK_THRESHOLD else self.network
 
-    def _latest_dumper_head(self, block_number: int) -> int:
-        """
-        The chain head to measure a `BlockDumper` block against, read at most every `HEAD_REFRESH_SECONDS`.
-
-        Waiting for room in a throttled queue can stretch a backfill over hours, far enough for
-        the head to move a block past the archive threshold. A failed read keeps the last known
-        head and is not repeated until the next refresh. With no head known at all, the block
-        itself stands in, which makes its distance 0: never archive.
-        """
+    def _latest_head(self, block_number: int) -> int:
+        """Refresh the cached head at most once a minute, keeping the last head on failure."""
         now = time.monotonic()
-        if self._dumper_head_read_at is None or now - self._dumper_head_read_at >= HEAD_REFRESH_SECONDS:
-            self._dumper_head_read_at = now
+        if self._head_read_at is None or now - self._head_read_at >= HEAD_REFRESH_SECONDS:
+            self._head_read_at = now
             try:
-                self._dumper_head_cache = self.subtensor.block
+                self._current_head_cache = self.subtensor.block
             except Exception:
                 logger.warning(
                     "Failed to read the chain head; using the last known head",
-                    last_known_head=self._dumper_head_cache,
+                    last_known_head=self._current_head_cache,
                     exc_info=True,
                 )
-        return self._dumper_head_cache if self._dumper_head_cache is not None else block_number
+        return self._current_head_cache if self._current_head_cache is not None else block_number
 
     def start(self) -> DryRunStats | None:
         """
@@ -149,8 +140,7 @@ class BackfillScheduler:
 
         # Refresh current head for accurate archive network decisions
         self._current_head_cache = self.subtensor.block
-        self._dumper_head_cache = self._current_head_cache
-        self._dumper_head_read_at = time.monotonic()
+        self._head_read_at = time.monotonic()
 
         total_blocks = self.to_block - self.from_block + 1
         network_type = self._get_network_type_for_block(self.from_block)
@@ -169,7 +159,7 @@ class BackfillScheduler:
         if self.dry_run:
             return self._run_dry_run()
 
-        self._run_backfill()
+        self._run_backfill(self._current_head_cache)
         return None
 
     def _run_dry_run(self) -> DryRunStats:
@@ -247,7 +237,7 @@ class BackfillScheduler:
 
         return stats
 
-    def _run_backfill(self) -> None:
+    def _run_backfill(self, starting_head: int) -> None:
         """Run the actual backfill process."""
         processed_count = 0
         total_blocks = self.to_block - self.from_block + 1
@@ -275,8 +265,6 @@ class BackfillScheduler:
 
                 try:
                     close_stale_connections()
-                    # Backfill measures itself against the latest head: `_current_head_cache`
-                    # is read from `subtensor.block`.
                     source = LATEST_BLOCK_SOURCE.name
 
                     with BlockProcessingTimer(mode="backfill", source=source):
@@ -290,8 +278,8 @@ class BackfillScheduler:
                     increment_blocks_processed("backfill", source=source)
 
                     # Track block lag (distance from chain head)
-                    if self._current_head_cache:
-                        set_block_lag("backfill", self._current_head_cache - block_number, source=source)
+                    if starting_head:
+                        set_block_lag("backfill", starting_head - block_number, source=source)
 
                     # Log each block being processed
                     progress_pct = (processed_count / total_blocks) * 100
@@ -374,9 +362,6 @@ class BackfillScheduler:
         executed_blocks_cache: dict[tuple[str, str], set[int]],
     ) -> None:
         """Process a registry item for backfill - only submits if not already executed."""
-        # When the head is unknown, fall back to block_number so the archive delta is 0
-        # (never archive), matching the removed _requires_archive_network's None behavior.
-        head_block = self._current_head_cache if self._current_head_cache is not None else block_number
         for args in registry_item.get_execution_args():
             args_json = serialize_args(args)
             cache_key = (registry_item.executable_path, args_json)
@@ -389,7 +374,7 @@ class BackfillScheduler:
                         block_number,
                         args,
                         executed_blocks,
-                        head_block=lambda: self._latest_dumper_head(block_number),
+                        head_block=lambda: self._latest_head(block_number),
                         gate=self.throttle_gate,
                     )
                 else:
@@ -398,7 +383,7 @@ class BackfillScheduler:
                         block_number,
                         args,
                         executed_blocks,
-                        head_block=head_block,
+                        head_block=self._latest_head(block_number),
                     )
             except Exception:
                 logger.exception(

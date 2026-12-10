@@ -170,28 +170,6 @@ def test_expired_lease_after_more_attempts_than_a_float_can_grow_is_still_retrie
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize(
-    ("age", "expected_kwargs"),
-    [
-        (timedelta(minutes=29), {"block_number": 100}),
-        (timedelta(minutes=31), {"block_number": 100, "_use_archive_network": True}),
-    ],
-    ids=["younger than the threshold", "older than the threshold"],
-)
-def test_retry_switches_to_the_archive_network_once_the_attempt_has_aged(dumper, age, expected_kwargs):
-    # 300 blocks at this dumper's 6 s per block are 30 minutes.
-    celery_task, _ = _register(dumper, always_fails, Queue("forever", retry=RetryPolicy(max_attempts=None)))
-    attempt = _attempt(always_fails, dispatch_queue="forever")
-    TaskAttempt.objects.filter(id=attempt.id).update(created_at=timezone.now() - age)
-
-    with patch.object(celery_task, "apply_async") as mock_apply_async, patch(ARCHIVE_USAGE) as archive_usage:
-        celery_task(100)
-
-    assert mock_apply_async.call_args.kwargs["kwargs"] == expected_kwargs
-    assert archive_usage.call_count == ("_use_archive_network" in expected_kwargs)
-
-
-@pytest.mark.django_db
 def test_last_allowed_attempt_is_given_up(dumper):
     celery_task, _ = _register(dumper, always_fails, Queue("two-tries", retry=RetryPolicy(max_attempts=2)))
     attempt = _attempt(always_fails, attempt_count=1, dispatch_queue="two-tries")

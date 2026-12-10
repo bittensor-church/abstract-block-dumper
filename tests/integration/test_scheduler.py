@@ -116,9 +116,8 @@ def test_restry_schedules_celery_task_with_eta():
         # Verify retry was scheduled with correct parameters
         mock_apply_async.assert_called_once()
         mock_apply_async.assert_called_once_with(
-            kwargs={
-                "block_number": current_block,
-            },
+            # The retry runs 2 minutes later (tests.settings), when the block is on the archive network.
+            kwargs={"block_number": current_block, "_use_archive_network": True},
             eta=task_attempt.next_retry_at,
         )
 
@@ -150,7 +149,7 @@ def test_backfill_retry_stays_on_backfill_queue():
             executable_path=executable_path,
         )
         mock_apply_async.assert_called_once_with(
-            kwargs={"block_number": current_block},
+            kwargs={"block_number": current_block, "_use_archive_network": True},
             eta=task_attempt.next_retry_at,
             queue="block-backfill",
         )
@@ -204,7 +203,7 @@ def test_task_level_queue_is_not_recorded_and_survives_retries():
         task_attempt.refresh_from_db()
         # No explicit queue, so the retry falls through to the task-level "high-priority".
         mock_apply_async.assert_called_once_with(
-            kwargs={"block_number": current_block},
+            kwargs={"block_number": current_block, "_use_archive_network": True},
             eta=task_attempt.next_retry_at,
         )
         assert task_attempt.celery_queue_override is None
@@ -234,7 +233,7 @@ def test_task_backfill_queue_overrides_live_queue_and_survives_retries():
 
         task_attempt.refresh_from_db()
         mock_apply_async.assert_called_once_with(
-            kwargs={"block_number": current_block},
+            kwargs={"block_number": current_block, "_use_archive_network": True},
             eta=task_attempt.next_retry_at,
             queue="high-priority-backfill",
         )
@@ -261,7 +260,7 @@ def test_live_retry_is_unaffected_by_a_task_backfill_queue():
             executable_path=executable_path,
         )
         mock_apply_async.assert_called_once_with(
-            kwargs={"block_number": current_block},
+            kwargs={"block_number": current_block, "_use_archive_network": True},
             eta=task_attempt.next_retry_at,
         )
         assert task_attempt.celery_queue_override is None
