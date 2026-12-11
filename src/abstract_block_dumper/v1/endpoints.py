@@ -25,12 +25,14 @@ from abstract_block_dumper._internal.providers.endpoint_pool import (
     redacted_url,
 )
 from abstract_block_dumper._internal.providers.substrate_reader import (
+    BlockNotOnEndpointError,
     ChainReadTimeoutError,
     SubstrateReader,
     pinned_client,
 )
 
 __all__ = [
+    "BlockNotOnEndpointError",
     "ChainReadTimeoutError",
     "Endpoint",
     "EndpointFailure",

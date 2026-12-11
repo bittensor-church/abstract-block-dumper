@@ -8,40 +8,43 @@ from abstract_block_dumper._internal.services.scheduler import task_scheduler_fa
 
 MAIN = "wss://main.example:443"
 BACKUP = "wss://backup.example:443"
+SECOND_BACKUP = "wss://second-backup.example:443"
+FROM_SETTINGS = "wss://from-settings.example:443"
+EXPLICIT = "wss://explicit.example:443"
 
 
 @pytest.mark.django_db
 def test_factory_reads_network_from_bittensor_network_setting(chain):
     """task_scheduler_factory() honors the BITTENSOR_NETWORK Django setting."""
-    with override_settings(BITTENSOR_NETWORK="test-net"):
+    with override_settings(BITTENSOR_NETWORK=FROM_SETTINGS):
         scheduler = task_scheduler_factory()
 
     assert scheduler.bittensor_client.get_block() == 1000
-    assert chain.connections == ["test-net"]
+    assert chain.connections == [FROM_SETTINGS]
 
 
 @pytest.mark.django_db
 def test_factory_explicit_network_overrides_setting(chain):
     """An explicit network argument wins over the BITTENSOR_NETWORK setting, and reads it without fallbacks."""
-    chain.unreachable.add("explicit")
+    chain.unreachable.add(EXPLICIT)
 
-    with override_settings(BITTENSOR_NETWORK="from-settings", BITTENSOR_FALLBACK_ENDPOINTS=[BACKUP]):
-        scheduler = task_scheduler_factory(network="explicit")
+    with override_settings(BITTENSOR_NETWORK=FROM_SETTINGS, BITTENSOR_FALLBACK_ENDPOINTS=[BACKUP]):
+        scheduler = task_scheduler_factory(network=EXPLICIT)
 
-    with pytest.raises(bittensor.RpcConnectionError, match="connection to explicit refused"):
+    with pytest.raises(bittensor.RpcConnectionError, match=f"connection to {EXPLICIT} refused"):
         scheduler.bittensor_client.get_block()
-    assert chain.connections == ["explicit"]
+    assert chain.connections == [EXPLICIT]
 
 
 @pytest.mark.django_db
 def test_head_reads_fall_back_to_the_fallback_endpoints_in_order(chain):
     chain.unreachable.update({MAIN, BACKUP})
 
-    with override_settings(BITTENSOR_NETWORK=MAIN, BITTENSOR_FALLBACK_ENDPOINTS=[BACKUP, "test"]):
+    with override_settings(BITTENSOR_NETWORK=MAIN, BITTENSOR_FALLBACK_ENDPOINTS=[BACKUP, SECOND_BACKUP]):
         scheduler = task_scheduler_factory()
 
     assert scheduler.bittensor_client.get_block(finalized=True) == 998
-    assert chain.connections == [MAIN, BACKUP, "test"]
+    assert chain.connections == [MAIN, BACKUP, SECOND_BACKUP]
 
 
 @pytest.mark.django_db
@@ -76,6 +79,10 @@ def test_a_head_read_stops_waiting_after_the_rpc_timeout(chain):
     [
         ("BITTENSOR_FALLBACK_ENDPOINTS", BACKUP, "BITTENSOR_FALLBACK_ENDPOINTS must be a list of endpoint URLs"),
         ("BITTENSOR_FALLBACK_ENDPOINTS", [BACKUP, 1], "BITTENSOR_FALLBACK_ENDPOINTS must be a list of endpoint URLs"),
+        ("BITTENSOR_FALLBACK_ENDPOINTS", ["test"], "must hold ws:// or wss:// URLs, got 'test'"),
+        ("BITTENSOR_FALLBACK_ENDPOINTS", [f" {BACKUP}"], "must hold ws:// or wss:// URLs, got ' wss://"),
+        ("BITTENSOR_FALLBACK_ENDPOINTS", ["https://backup.example"], "must hold ws:// or wss:// URLs"),
+        ("BITTENSOR_NETWORK", "fineny", "Unknown network 'fineny'"),
         ("BLOCK_DUMPER_RPC_TIMEOUT", 0, "BLOCK_DUMPER_RPC_TIMEOUT must be a positive number of seconds"),
         ("BLOCK_DUMPER_RPC_TIMEOUT", "10", "BLOCK_DUMPER_RPC_TIMEOUT must be a positive number of seconds"),
     ],

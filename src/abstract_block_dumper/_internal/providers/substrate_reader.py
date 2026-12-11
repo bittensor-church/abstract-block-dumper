@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from typing import Final, Generic, TypeVar
 
 import bittensor
@@ -25,6 +25,17 @@ from abstract_block_dumper._internal.providers.substrate_session import (
 IDLE_CLOSE_SECONDS: Final = 300.0
 """How long a connection nobody reads through stays open, such as a backup's after reads return to the main endpoint."""
 
+TIMEOUT_BLAME_SHARE: Final = 0.5
+"""
+The share of a read's timeout an endpoint must have had for running out of it to fail the endpoint.
+
+An endpoint a read reaches near its deadline, after an earlier endpoint used most of the time,
+has not shown that it is slow.
+"""
+
+SDK_MISSING_BLOCK_MESSAGES: Final = ("no block at height ", "no header for ", "Block not found for ")
+"""How the SDK's `ChainError` begins when the node has no block of that number or hash."""
+
 C = TypeVar("C", bound=AsyncClient)
 T = TypeVar("T")
 
@@ -35,6 +46,15 @@ class ChainReadTimeoutError(bittensor.RpcConnectionError, TimeoutError):
 
     It is an `RpcConnectionError`, so code that handles a read the SDK's transport could not
     complete handles a read that ran out of time the same way.
+    """
+
+
+class BlockNotOnEndpointError(bittensor.ChainError):
+    """
+    A read of a block the endpoint does not have, such as one past its head while it catches up with the chain.
+
+    A read function raises it, for instance when `Client.block_info` returns None, so that
+    `SubstrateReader` asks the next endpoint.
     """
 
 
@@ -54,9 +74,16 @@ class SubstrateReader(Generic[C]):
     A read goes to the first endpoint in the pool's order. When that endpoint cannot be connected
     to, refuses this source or drops the connection, it fails and the same read goes on to the
     next endpoint, each endpoint at most once, while the deadline lasts. A read that runs out of
-    time fails the endpoint it was waiting on and raises `ChainReadTimeoutError`; when every endpoint
-    fails, the read raises the last endpoint's error. An error an endpoint answered with, such
-    as `bittensor.ChainError`, belongs to the read: it fails no endpoint and is raised as is.
+    time raises `ChainReadTimeoutError` and fails the endpoint it was waiting on, unless that
+    endpoint had less than `TIMEOUT_BLAME_SHARE` of the timeout. When every endpoint fails, the
+    read raises the last endpoint's error.
+
+    An endpoint that answers that it does not have the block, with `BlockNotOnEndpointError` or
+    the SDK's `ChainError` for a missing block, does not fail: the same read goes on to the next
+    endpoint, and when none has the block, the read raises the last answer. Any other
+    `bittensor.ChainError` an endpoint answered with belongs to the read: it fails no endpoint and
+    is raised as is. A `ChainError` the SDK raises for a broken connection, such as a reconnect
+    rejected with HTTP 503, fails the endpoint.
 
     The reader keeps one connection per endpoint and closes one nobody read through for
     `idle_close_seconds`. Reads run one at a time; the deadline starts once a read's turn comes.
@@ -103,19 +130,20 @@ class SubstrateReader(Generic[C]):
                         deadline += wait
                     session = SubstrateSession(self._client_factory(endpoint.url))
                     self._sessions[endpoint] = session
+                time_left = deadline - self._monotonic()
                 try:
-                    result = session.run(read, timeout=deadline - self._monotonic())
+                    result = session.run(read, timeout=time_left)
+                except DeadlineExceededError as error:
+                    raise self._timed_out(endpoint, time_left) from error
                 except BaseException as error:
+                    if _block_not_on_endpoint(error):
+                        self._last_used[endpoint] = self._monotonic()
+                        last_error = error
+                        continue
                     failure = _endpoint_failure(error)
                     self._after_error(endpoint, session, error, failure)
                     if failure is None:
                         raise
-                    if isinstance(error, DeadlineExceededError):
-                        msg = (
-                            f"Chain endpoint {endpoint.role} ({endpoint.display_url}) of pool {self.pool.name!r} "
-                            f"did not finish the read within {self.timeout:g} s"
-                        )
-                        raise ChainReadTimeoutError(msg) from error
                     last_error = error
                     continue
                 self._last_used[endpoint] = self._monotonic()
@@ -131,6 +159,17 @@ class SubstrateReader(Generic[C]):
         with self._lock:
             for endpoint in list(self._sessions):
                 self._drop_session(endpoint)
+
+    def _timed_out(self, endpoint: Endpoint, time_left: float) -> ChainReadTimeoutError:
+        """Drop the connection a read ran out of time on, failing `endpoint` if it had a fair share of the time."""
+        self._drop_session(endpoint)
+        source = f"Chain endpoint {endpoint.role} ({endpoint.display_url}) of pool {self.pool.name!r}"
+        if time_left < self.timeout * TIMEOUT_BLAME_SHARE:
+            return ChainReadTimeoutError(
+                f"{source} did not finish the read in the {time_left:.1f} s left of the read's {self.timeout:g} s"
+            )
+        self.pool.failed(endpoint, EndpointFailure.TIMEOUT)
+        return ChainReadTimeoutError(f"{source} did not finish the read within {self.timeout:g} s")
 
     def _after_error(
         self,
@@ -163,6 +202,15 @@ class SubstrateReader(Generic[C]):
 
 def _endpoint_failure(error: BaseException) -> EndpointFailure | None:
     """The endpoint's failure `error` shows, or None when the error is not the endpoint's."""
+    failure = _transport_failure(error)
+    if failure is None and isinstance(error, bittensor.ChainError):
+        # The SDK raises a reconnect it could not complete, such as a handshake a proxy in front of
+        # a restarting node rejects with HTTP 503, as a ChainError caused by the transport's error.
+        failure = next(filter(None, map(_transport_failure, _causes(error))), None)
+    return failure
+
+
+def _transport_failure(error: BaseException) -> EndpointFailure | None:
     if isinstance(error, bittensor.RpcPolicyError):
         return EndpointFailure.REFUSED
     if isinstance(error, TimeoutError):
@@ -170,3 +218,18 @@ def _endpoint_failure(error: BaseException) -> EndpointFailure | None:
     if isinstance(error, (bittensor.RpcConnectionError, OSError, WebSocketException)):
         return EndpointFailure.CONNECTION
     return None
+
+
+def _block_not_on_endpoint(error: BaseException) -> bool:
+    if isinstance(error, BlockNotOnEndpointError):
+        return True
+    return isinstance(error, bittensor.ChainError) and str(error).startswith(SDK_MISSING_BLOCK_MESSAGES)
+
+
+def _causes(error: BaseException) -> Iterator[BaseException]:
+    seen = {id(error)}
+    cause = error.__cause__
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        yield cause
+        cause = cause.__cause__

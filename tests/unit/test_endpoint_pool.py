@@ -69,6 +69,17 @@ def test_each_failure_in_a_row_doubles_the_cooldown_up_to_ten_minutes(pool, cloc
         assert _order(pool)[0] == "main"
 
 
+def test_a_long_run_of_failures_keeps_the_longest_cooldown(pool, clock):
+    main = _endpoint(pool, "main")
+    for _ in range(2000):
+        pool.failed(main, EndpointFailure.CONNECTION)
+
+    clock.now = 599.9
+    assert _order(pool)[0] == "backup-1"
+    clock.now = 600.0
+    assert _order(pool)[0] == "main"
+
+
 def test_a_finished_read_ends_the_run_of_failures(pool, clock):
     main = _endpoint(pool, "main")
     pool.failed(main, EndpointFailure.TIMEOUT)

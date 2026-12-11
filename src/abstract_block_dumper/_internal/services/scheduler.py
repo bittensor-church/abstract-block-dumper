@@ -359,4 +359,9 @@ def _fallback_endpoints_setting() -> list[str]:
     if isinstance(fallback_endpoints, str) or not all(isinstance(url, str) for url in fallback_endpoints):
         msg = "BITTENSOR_FALLBACK_ENDPOINTS must be a list of endpoint URLs"
         raise ValueError(msg)
+    for url in fallback_endpoints:
+        # A network name could be another chain's, such as `test` behind `finney`.
+        if not url.startswith(("ws://", "wss://")):
+            msg = f"BITTENSOR_FALLBACK_ENDPOINTS must hold ws:// or wss:// URLs, got {url!r}"
+            raise ValueError(msg)
     return list(fallback_endpoints)

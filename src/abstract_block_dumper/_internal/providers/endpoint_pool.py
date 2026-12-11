@@ -23,6 +23,9 @@ FIRST_COOLDOWN_SECONDS: Final = 60.0
 MAX_COOLDOWN_SECONDS: Final = 600.0
 """The longest an endpoint is skipped; each further failure in a row doubles the cooldown up to it."""
 
+MAX_COOLDOWN_DOUBLINGS: Final = 32
+"""Doublings past which the cooldown stops growing, long after it reaches `max_cooldown`; a float overflows at 1024."""
+
 REFUSAL_WAIT_FALLBACK_SECONDS: Final = 10.0
 """The wait before reconnecting to an endpoint whose refusal named no usable `Retry-After`."""
 
@@ -161,7 +164,8 @@ class EndpointPool:
             now = self._monotonic()
             health = self._health[endpoint]
             health.failures_in_a_row += 1
-            cooldown = min(self._first_cooldown * 2 ** (health.failures_in_a_row - 1), self._max_cooldown)
+            doublings = min(health.failures_in_a_row - 1, MAX_COOLDOWN_DOUBLINGS)
+            cooldown = min(self._first_cooldown * 2**doublings, self._max_cooldown)
             requested_wait = _requested_wait_seconds(retry_after) if failure is EndpointFailure.REFUSED else None
             if requested_wait is not None:
                 cooldown = max(cooldown, min(requested_wait, self._max_cooldown))

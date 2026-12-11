@@ -6,6 +6,10 @@ import asyncio
 from dataclasses import dataclass, field
 
 import bittensor
+from bittensor._transport.errors import SubstrateRequestException
+from websockets.datastructures import Headers
+from websockets.exceptions import InvalidStatus
+from websockets.http11 import Response
 
 
 @dataclass
@@ -14,7 +18,9 @@ class FakeChain:
     Chain heads and the behaviour of each endpoint that serves them.
 
     An endpoint in `unreachable` fails to connect, one in `refusing` refuses this source with the
-    `Retry-After` it maps to, and one in `silent` connects but never answers a read.
+    `Retry-After` it maps to, and one in `silent` connects but never answers a read. One in
+    `rejecting_reconnects` fails reads as the SDK does once a proxy rejects its reconnects with
+    HTTP 503, and one in `heads` has blocks only up to the head it maps to.
     """
 
     head: int = 1000
@@ -22,6 +28,8 @@ class FakeChain:
     unreachable: set[str] = field(default_factory=set)
     refusing: dict[str, str | None] = field(default_factory=dict)
     silent: set[str] = field(default_factory=set)
+    rejecting_reconnects: set[str] = field(default_factory=set)
+    heads: dict[str, int] = field(default_factory=dict)
     connections: list[str] = field(default_factory=list)
     reads: list[str] = field(default_factory=list)
     closed: list[str] = field(default_factory=list)
@@ -58,7 +66,26 @@ class FakeChainClient:
         await self._serve_read()
         return self.chain.finalized_head
 
+    async def block_hash(self, number: int) -> str:
+        """The hash of block `number`, raising the SDK's error for a block past this endpoint's head."""
+        await self._serve_read()
+        if number > self.chain.heads.get(self.url, self.chain.head):
+            raise bittensor.ChainError(f"no block at height {number}")
+        return f"0x{number:x}"
+
     async def _serve_read(self) -> None:
         if self.url in self.chain.silent:
             await asyncio.Event().wait()
+        if self.url in self.chain.rejecting_reconnects:
+            raise _rejected_reconnect_error()
         self.chain.reads.append(self.url)
+
+
+def _rejected_reconnect_error() -> bittensor.ChainError:
+    """The error chain `RpcSubstrate` raises for a read whose reconnect a proxy rejected with HTTP 503."""
+    handshake = InvalidStatus(Response(503, "Service Unavailable", Headers()))
+    transport = SubstrateRequestException("RPC endpoint rejected the WebSocket handshake (HTTP 503)")
+    transport.__cause__ = handshake
+    error = bittensor.ChainError(str(transport))
+    error.__cause__ = transport
+    return error

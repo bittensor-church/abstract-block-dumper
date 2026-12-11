@@ -4,6 +4,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Final
 
 import bittensor
+from bittensor.settings import resolve_endpoint
 
 from abstract_block_dumper._internal.providers.endpoint_pool import EndpointPool
 from abstract_block_dumper._internal.providers.substrate_reader import SubstrateReader, pinned_client
@@ -69,7 +70,12 @@ def bittensor_connection_client_factory(
         fallback_endpoints: Endpoints of the same chain, in the order reads fall back to them.
         read_timeout: Seconds one read may take, connecting included.
 
+    Raises:
+        ValueError: An endpoint is neither a known network name nor a `ws://` / `wss://` URL.
+
     """
+    for url in (network, *fallback_endpoints):
+        resolve_endpoint(url)
     pool = EndpointPool(SCHEDULER_POOL_NAME, [network, *fallback_endpoints])
     return BittensorConnectionClient(SubstrateReader(pool, timeout=read_timeout, client_factory=pinned_client))
 

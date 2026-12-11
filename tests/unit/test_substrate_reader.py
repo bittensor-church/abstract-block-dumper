@@ -3,7 +3,7 @@ import time
 import bittensor
 import pytest
 
-from abstract_block_dumper.v1.endpoints import EndpointPool, SubstrateReader
+from abstract_block_dumper.v1.endpoints import BlockNotOnEndpointError, EndpointPool, SubstrateReader
 from tests.fake_chain import FakeChain, FakeChainClient
 
 MAIN = "wss://main.example:443"
@@ -43,6 +43,10 @@ def _reader(
 
 async def _head(client: FakeChainClient) -> int:
     return await client.block()
+
+
+async def _block_995(client: FakeChainClient) -> str:
+    return await client.block_hash(995)
 
 
 def _wait_for_closes(chain: FakeChain, count: int) -> list[str]:
@@ -193,3 +197,71 @@ def test_a_read_that_fails_on_its_own_fails_no_endpoint_and_drops_the_connection
 
     assert chain.connections == [MAIN, MAIN]
     assert chain.reads == [MAIN]
+
+
+def test_a_reconnect_rejected_at_the_handshake_fails_the_endpoint_and_moves_the_read_on(chain, clock):
+    chain.rejecting_reconnects.add(MAIN)
+    reader = _reader(chain, clock, [MAIN, BACKUP])
+
+    assert reader.read(_head) == 1000
+    clock.now = 30.0
+    reader.read(_head)
+
+    assert chain.connections == [MAIN, BACKUP]
+    assert chain.reads == [BACKUP, BACKUP]
+
+
+def test_an_endpoint_without_the_block_passes_the_read_on_and_stays_first(chain, clock):
+    chain.heads[MAIN] = 990
+    reader = _reader(chain, clock, [MAIN, BACKUP])
+
+    assert reader.read(_block_995) == "0x3e3"
+    reader.read(_head)
+
+    assert chain.connections == [MAIN, BACKUP]
+    assert chain.reads == [MAIN, BACKUP, MAIN]
+
+
+def test_a_read_that_reports_a_missing_block_passes_the_read_on(chain, clock):
+    reader = _reader(chain, clock, [MAIN, BACKUP])
+
+    async def header(client: FakeChainClient) -> int:
+        if client.url == MAIN:
+            raise BlockNotOnEndpointError("block 995 has no header on this endpoint")
+        return await client.block()
+
+    assert reader.read(header) == 1000
+    assert chain.reads == [BACKUP]
+
+
+def test_when_no_endpoint_has_the_block_the_read_raises_the_last_answer_and_keeps_the_connections(chain, clock):
+    chain.heads.update({MAIN: 990, BACKUP: 992})
+    reader = _reader(chain, clock, [MAIN, BACKUP])
+
+    with pytest.raises(bittensor.ChainError, match="no block at height 995"):
+        reader.read(_block_995)
+    reader.read(_head)
+
+    assert chain.connections == [MAIN, BACKUP]
+    assert chain.reads == [MAIN, BACKUP, MAIN]
+
+
+def test_an_endpoint_left_with_the_end_of_the_read_time_is_not_failed_for_running_out_of_it(chain, clock):
+    chain.unreachable.add(MAIN)
+    chain.silent.add(BACKUP)
+
+    def client(url: str) -> FakeChainClient:
+        if url == MAIN:
+            clock.now += 0.25  # The main endpoint takes most of the 0.3 s read to fail.
+        return chain.client(url)
+
+    pool = EndpointPool("chain", [MAIN, BACKUP], monotonic=clock)
+    reader = SubstrateReader(pool, timeout=0.3, client_factory=client, monotonic=clock, sleep=clock.sleep)
+    left = r"backup-1 .* did not finish the read in the 0\.\d s left of the read's 0\.3 s"
+    with pytest.raises(TimeoutError, match=left):
+        reader.read(_head)
+    chain.silent.clear()
+
+    assert [endpoint.role for endpoint in pool.attempt_order()] == ["backup-1", "main"]
+    assert reader.read(_head) == 1000
+    assert chain.reads == [BACKUP]

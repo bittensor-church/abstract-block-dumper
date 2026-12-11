@@ -61,10 +61,27 @@ def record_block_task():
     block_task(_record_block)
 
 
+class _BackfillSubtensor:
+    """The `bt.Subtensor` the backfill scheduler reads the chain head from."""
+
+    def __init__(self, chain: FakeChain) -> None:
+        self._chain = chain
+
+    @property
+    def block(self) -> int:
+        return self._chain.head
+
+
 @pytest.fixture
 def chain() -> Iterator[FakeChain]:
     chain = FakeChain(head=101)
-    with patch("abstract_block_dumper._internal.providers.bittensor_client.pinned_client", chain.client):
+    with (
+        patch("abstract_block_dumper._internal.providers.bittensor_client.pinned_client", chain.client),
+        patch(
+            "abstract_block_dumper._internal.services.utils.get_bittensor_client",
+            return_value=_BackfillSubtensor(chain),
+        ),
+    ):
         yield chain
 
 
