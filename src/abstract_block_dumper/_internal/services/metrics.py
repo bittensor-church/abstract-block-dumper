@@ -50,6 +50,8 @@ QUEUE_MESSAGES = None  # Messages waiting in a BlockDumper queue on the broker
 QUEUE_CONSUMERS = None  # Consumers of a BlockDumper queue, where the broker reports them
 TASKS_GIVEN_UP = None  # Attempts that will not be retried again
 THROTTLED = None  # Backfill or lookback submissions held back by a queue's throttle
+ENDPOINT_READS = None  # Chain reads an endpoint of an endpoint pool finished
+ENDPOINT_FAILURES = None  # Chain reads an endpoint of an endpoint pool failed
 
 if PROMETHEUS_AVAILABLE:
     BLOCKS_PROCESSED = Counter(  # type: ignore
@@ -161,12 +163,36 @@ if PROMETHEUS_AVAILABLE:
         "Block task messages a worker discarded unexecuted because their message TTL passed",
         ["queue"],
     )
+    ENDPOINT_READS = Counter(  # type: ignore
+        "block_dumper_chain_endpoint_reads_total",
+        "Chain reads an endpoint of an endpoint pool finished",
+        # endpoint: the endpoint's role in the pool ('main', 'backup-1', ...), never its URL.
+        ["pool", "endpoint"],
+    )
+    ENDPOINT_FAILURES = Counter(  # type: ignore
+        "block_dumper_chain_endpoint_failures_total",
+        "Chain reads an endpoint of an endpoint pool failed, each starting a cooldown of the endpoint",
+        # failure: 'timeout', 'refused' or 'connection'.
+        ["pool", "endpoint", "failure"],
+    )
 
 
 def increment_blocks_processed(mode: str, *, source: str) -> None:
     """Increment the blocks processed counter for one chain head."""
     if PROMETHEUS_AVAILABLE and BLOCKS_PROCESSED is not None:
         BLOCKS_PROCESSED.labels(mode=mode, source=source).inc()
+
+
+def increment_endpoint_reads(pool: str, endpoint: str) -> None:
+    """Count a chain read an endpoint of `pool` finished."""
+    if PROMETHEUS_AVAILABLE and ENDPOINT_READS is not None:
+        ENDPOINT_READS.labels(pool=pool, endpoint=endpoint).inc()
+
+
+def increment_endpoint_failures(pool: str, endpoint: str, failure: str) -> None:
+    """Count a chain read an endpoint of `pool` failed."""
+    if PROMETHEUS_AVAILABLE and ENDPOINT_FAILURES is not None:
+        ENDPOINT_FAILURES.labels(pool=pool, endpoint=endpoint, failure=failure).inc()
 
 
 def increment_tasks_submitted(task_name: str) -> None:

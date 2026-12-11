@@ -1,40 +1,92 @@
-from unittest.mock import patch
+import time
 
+import bittensor
 import pytest
 from django.test import override_settings
 
 from abstract_block_dumper._internal.services.scheduler import task_scheduler_factory
 
+MAIN = "wss://main.example:443"
+BACKUP = "wss://backup.example:443"
+
 
 @pytest.mark.django_db
-@patch("abstract_block_dumper._internal.services.utils.get_bittensor_client")
-def test_factory_reads_network_from_bittensor_network_setting(mock_get_bittensor_client):
+def test_factory_reads_network_from_bittensor_network_setting(chain):
     """task_scheduler_factory() honors the BITTENSOR_NETWORK Django setting."""
-    mock_get_bittensor_client.return_value.block = 100
-
     with override_settings(BITTENSOR_NETWORK="test-net"):
         scheduler = task_scheduler_factory()
 
-    assert scheduler.bittensor_client.network == "test-net"
+    assert scheduler.bittensor_client.get_block() == 1000
+    assert chain.connections == ["test-net"]
 
 
 @pytest.mark.django_db
-@patch("abstract_block_dumper._internal.services.utils.get_bittensor_client")
-def test_factory_explicit_network_overrides_setting(mock_get_bittensor_client):
-    """An explicit network argument wins over the BITTENSOR_NETWORK setting."""
-    mock_get_bittensor_client.return_value.block = 100
+def test_factory_explicit_network_overrides_setting(chain):
+    """An explicit network argument wins over the BITTENSOR_NETWORK setting, and reads it without fallbacks."""
+    chain.unreachable.add("explicit")
 
-    with override_settings(BITTENSOR_NETWORK="from-settings"):
+    with override_settings(BITTENSOR_NETWORK="from-settings", BITTENSOR_FALLBACK_ENDPOINTS=[BACKUP]):
         scheduler = task_scheduler_factory(network="explicit")
 
-    assert scheduler.bittensor_client.network == "explicit"
+    with pytest.raises(bittensor.RpcConnectionError, match="connection to explicit refused"):
+        scheduler.bittensor_client.get_block()
+    assert chain.connections == ["explicit"]
 
 
 @pytest.mark.django_db
-@patch("abstract_block_dumper._internal.services.utils.get_bittensor_client")
-def test_factory_uses_the_default_stuck_task_sweep_settings(mock_get_bittensor_client):
-    mock_get_bittensor_client.return_value.block = 100
+def test_head_reads_fall_back_to_the_fallback_endpoints_in_order(chain):
+    chain.unreachable.update({MAIN, BACKUP})
 
+    with override_settings(BITTENSOR_NETWORK=MAIN, BITTENSOR_FALLBACK_ENDPOINTS=[BACKUP, "test"]):
+        scheduler = task_scheduler_factory()
+
+    assert scheduler.bittensor_client.get_block(finalized=True) == 998
+    assert chain.connections == [MAIN, BACKUP, "test"]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("fallback_endpoints", [None, []], ids=["unset", "empty"])
+def test_without_fallback_endpoints_head_reads_use_the_main_endpoint_alone(chain, fallback_endpoints):
+    chain.unreachable.add(MAIN)
+
+    with override_settings(BITTENSOR_NETWORK=MAIN, BITTENSOR_FALLBACK_ENDPOINTS=fallback_endpoints):
+        scheduler = task_scheduler_factory()
+
+    with pytest.raises(bittensor.RpcConnectionError, match="connection to wss://main.example:443 refused"):
+        scheduler.bittensor_client.get_block()
+    assert chain.connections == [MAIN]
+
+
+@pytest.mark.django_db
+def test_a_head_read_stops_waiting_after_the_rpc_timeout(chain):
+    chain.silent.add(MAIN)
+
+    with override_settings(BITTENSOR_NETWORK=MAIN, BLOCK_DUMPER_RPC_TIMEOUT=0.3):
+        scheduler = task_scheduler_factory()
+
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match="did not finish the read within 0.3 s"):
+        scheduler.bittensor_client.get_block()
+    assert time.monotonic() - started < 2
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("setting", "value", "message"),
+    [
+        ("BITTENSOR_FALLBACK_ENDPOINTS", BACKUP, "BITTENSOR_FALLBACK_ENDPOINTS must be a list of endpoint URLs"),
+        ("BITTENSOR_FALLBACK_ENDPOINTS", [BACKUP, 1], "BITTENSOR_FALLBACK_ENDPOINTS must be a list of endpoint URLs"),
+        ("BLOCK_DUMPER_RPC_TIMEOUT", 0, "BLOCK_DUMPER_RPC_TIMEOUT must be a positive number of seconds"),
+        ("BLOCK_DUMPER_RPC_TIMEOUT", "10", "BLOCK_DUMPER_RPC_TIMEOUT must be a positive number of seconds"),
+    ],
+)
+def test_factory_rejects_invalid_chain_settings(setting, value, message):
+    with override_settings(**{setting: value}), pytest.raises(ValueError, match=message):
+        task_scheduler_factory()
+
+
+@pytest.mark.django_db
+def test_factory_uses_the_default_stuck_task_sweep_settings():
     scheduler = task_scheduler_factory()
 
     assert scheduler.stale_task_timeout == 1800
@@ -43,10 +95,7 @@ def test_factory_uses_the_default_stuck_task_sweep_settings(mock_get_bittensor_c
 
 
 @pytest.mark.django_db
-@patch("abstract_block_dumper._internal.services.utils.get_bittensor_client")
-def test_factory_reads_the_stuck_task_sweep_settings(mock_get_bittensor_client):
-    mock_get_bittensor_client.return_value.block = 100
-
+def test_factory_reads_the_stuck_task_sweep_settings():
     with override_settings(
         BLOCK_DUMPER_STALE_TASK_TIMEOUT_SECONDS=3600,
         BLOCK_DUMPER_STALE_TASK_SWEEP_INTERVAL_SECONDS=15.5,
@@ -60,10 +109,7 @@ def test_factory_reads_the_stuck_task_sweep_settings(mock_get_bittensor_client):
 
 
 @pytest.mark.django_db
-@patch("abstract_block_dumper._internal.services.utils.get_bittensor_client")
-def test_factory_accepts_none_to_disable_the_sweep(mock_get_bittensor_client):
-    mock_get_bittensor_client.return_value.block = 100
-
+def test_factory_accepts_none_to_disable_the_sweep():
     with override_settings(BLOCK_DUMPER_STALE_TASK_TIMEOUT_SECONDS=None):
         scheduler = task_scheduler_factory()
 
@@ -116,9 +162,6 @@ def test_factory_accepts_none_to_disable_the_sweep(mock_get_bittensor_client):
         ),
     ],
 )
-@patch("abstract_block_dumper._internal.services.utils.get_bittensor_client")
-def test_factory_rejects_invalid_stuck_task_sweep_settings(mock_get_bittensor_client, setting, value, message):
-    mock_get_bittensor_client.return_value.block = 100
-
+def test_factory_rejects_invalid_stuck_task_sweep_settings(setting, value, message):
     with override_settings(**{setting: value}), pytest.raises(ValueError, match=message):
         task_scheduler_factory()

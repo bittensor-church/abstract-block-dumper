@@ -7,8 +7,11 @@ from django.conf import settings
 import abstract_block_dumper._internal.dal.django_dal as abd_dal
 from abstract_block_dumper._internal.dal.db_connections import close_stale_connections
 from abstract_block_dumper._internal.dal.memory_registry import RegistryItem
+from abstract_block_dumper._internal.numeric import is_positive_number
 from abstract_block_dumper._internal.providers.bittensor_client import (
+    DEFAULT_READ_TIMEOUT_SECONDS,
     BittensorConnectionClient,
+    bittensor_connection_client_factory,
 )
 from abstract_block_dumper._internal.services.block_processor import BaseBlockProcessor, block_processor_factory
 from abstract_block_dumper._internal.services.block_source import BlockSource
@@ -157,9 +160,8 @@ class TaskScheduler:
 
         Failures stay inside the head that caused them: a head whose read or processing
         raises loses only its own turn, so an unhealthy one (eg. one whose blocks fail to
-        process) cannot starve the heads that are still healthy. A read that stalls is not
-        covered: it blocks this thread, and every head with it, until the SDK answers or
-        gives up.
+        process) cannot starve the heads that are still healthy. A read that stalls blocks this
+        thread, and every head with it, for at most `BLOCK_DUMPER_RPC_TIMEOUT`.
         """
         if not self._ensure_starting_block(block_source, registry_items):
             return
@@ -319,13 +321,20 @@ def task_scheduler_factory(network: str | None = None) -> TaskScheduler:
     Factory for TaskScheduler.
 
     Args:
-        network (str | None): Bittensor network name. If None, it is read from the
-            ``BITTENSOR_NETWORK`` Django setting, falling back to "finney".
+        network (str | None): Bittensor network name or endpoint. If None, it is read from the
+            ``BITTENSOR_NETWORK`` Django setting, falling back to "finney", together with the
+            ``BITTENSOR_FALLBACK_ENDPOINTS`` setting that lists that network's backups.
 
     """
+    fallback_endpoints: list[str] = []
     if network is None:
         network = getattr(settings, "BITTENSOR_NETWORK", "finney")
-    bittensor_client = BittensorConnectionClient(network=network)
+        fallback_endpoints = _fallback_endpoints_setting()
+    read_timeout = getattr(settings, "BLOCK_DUMPER_RPC_TIMEOUT", DEFAULT_READ_TIMEOUT_SECONDS)
+    if not is_positive_number(read_timeout):
+        msg = "BLOCK_DUMPER_RPC_TIMEOUT must be a positive number of seconds"
+        raise ValueError(msg)
+    bittensor_client = bittensor_connection_client_factory(network, fallback_endpoints, read_timeout)
     state_resolver = DefaultBlockStateResolver(bittensor_client=bittensor_client)
     block_processor = block_processor_factory()
     stale_task_timeout, stale_task_sweep_interval, stale_task_batch_size = stale_task_settings()
@@ -342,3 +351,12 @@ def task_scheduler_factory(network: str | None = None) -> TaskScheduler:
         queue_monitor=QueueMonitor(),
         queue_reconciler=queue_reconciler_factory(block_processor.registry),
     )
+
+
+def _fallback_endpoints_setting() -> list[str]:
+    """`BITTENSOR_FALLBACK_ENDPOINTS`, empty when it is unset or None."""
+    fallback_endpoints = getattr(settings, "BITTENSOR_FALLBACK_ENDPOINTS", None) or []
+    if isinstance(fallback_endpoints, str) or not all(isinstance(url, str) for url in fallback_endpoints):
+        msg = "BITTENSOR_FALLBACK_ENDPOINTS must be a list of endpoint URLs"
+        raise ValueError(msg)
+    return list(fallback_endpoints)

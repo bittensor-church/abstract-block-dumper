@@ -132,6 +132,37 @@ default `CONN_MAX_AGE = 0` that is a new connection on every poll. With persiste
 set `CONN_HEALTH_CHECKS = True` as well: without it the first poll after a restart still fails
 on the dropped connection and only the next one reconnects.
 
+### Chain endpoints and fallbacks
+
+The scheduler reads the chain heads from `BITTENSOR_NETWORK`, the main endpoint, and from
+`BITTENSOR_FALLBACK_ENDPOINTS`, its backups, in that order. Without fallback endpoints it reads
+the main endpoint alone; the SDK's own public endpoints are never added.
+
+- **Switching.** An endpoint fails a read when it cannot be connected to, refuses this source
+  (HTTP 429 or 403, or a policy error), drops the connection or does not finish the read within
+  `BLOCK_DUMPER_RPC_TIMEOUT`, connecting included. A failure skips the endpoint for a cooldown,
+  and the read goes on to the next endpoint while time is left, each endpoint at most once. An
+  error the endpoint answered with, such as an unknown block, fails no endpoint.
+- **Cooldown.** 1 minute after the first failure, doubled with each further failure in a row
+  up to 10 minutes, and at least the `Retry-After` of a refusal. A read the endpoint finishes
+  ends its cooldown.
+- **Returning.** Each read goes to the first endpoint out of cooldown, so reads return to the
+  main endpoint once its cooldown is over. A backup's connection stays open for 5 minutes after
+  its last read, ready if the return fails.
+- **Every endpoint failing.** The next read starts with the endpoint whose cooldown ends first.
+  A new connection to an endpoint that refused this source waits for its `Retry-After`, up to
+  20 seconds. The scheduler logs the failed poll and polls again after `BLOCK_DUMPER_POLL_INTERVAL`.
+
+Each switch to another endpoint is logged once, as `Chain reads moved to another endpoint`.
+Logs and metrics name an endpoint by its role, `main` or `backup-N`, and log its URL without
+credentials, path or query.
+
+The same pool is public in `abstract_block_dumper.v1.endpoints`, for a project that wants it
+for its own chain reads: `EndpointPool` chooses the endpoint and keeps the cooldowns, and
+`SubstrateReader` runs reads against the async `bittensor.Client` with a deadline. A project
+can also drive `EndpointPool` from a transport of its own, such as an EVM JSON-RPC provider,
+reporting each outcome with `succeeded` or `failed`.
+
 ### 4. Start Celery Workers
 In separate terminals, start Celery workers to execute tasks:
 ```bash
@@ -567,7 +598,9 @@ celery -A your_project beat --loglevel=info
   carry `mode` (`realtime`/`backfill`) and `source` (`latest`/`finalized`) labels.
   `BlockDumper` tasks add `task_lease_expired_total`, `messages_expired_total`,
   `tasks_given_up_total`, `inflight_tasks`, `queue_messages`, `queue_consumers` and
-  `throttled_total`.
+  `throttled_total`. Endpoint pools add `chain_endpoint_reads_total` and
+  `chain_endpoint_failures_total`, labelled with `pool`, `endpoint` (`main`, `backup-1`, ...)
+  and, for failures, `failure` (`timeout`, `refused`, `connection`).
   The package does not expose an HTTP endpoint; the scheduler and the backfill command are
   separate processes and need their own scrape targets.
 - **Logs.** All logging goes through `structlog` with keyword context such as `block_number`,
@@ -606,7 +639,8 @@ CELERY_BROKER_URL = "redis://localhost:6379/0"
 CELERY_RESULT_BACKEND = "redis://localhost:6379/0"
 
 # Abstract Block Dumper specific settings
-BITTENSOR_NETWORK = "finney"  # Options: 'finney', 'local', 'test', 'devnet', 'archive'
+BITTENSOR_NETWORK = "finney"  # Options: 'finney', 'local', 'test', 'devnet', 'archive', or a ws(s):// URL
+BITTENSOR_FALLBACK_ENDPOINTS = []  # ws(s):// endpoints of the same chain, read when the main one fails
 BLOCK_DUMPER_START_FROM_BLOCK = "current"  # Options: None, 'current', or int
 BLOCK_DUMPER_POLL_INTERVAL = 1  # seconds between polling for new blocks
 BLOCK_DUMPER_LOOKBACK_ENABLED = True  # honor per-task backfilling_lookback (default True)
@@ -623,10 +657,32 @@ BLOCK_TASK_MAX_RETRY_DELAY_MINUTES = 1440  # maximum retry delay (24 hours)
 ### `BITTENSOR_NETWORK`
 - **Type:** `str`
 - **Default:** `'finney'`
-- **Description:** Which [Bittensor network](https://docs.learnbittensor.org/concepts/bittensor-networks) the live scheduler (`block_tasks_v1`) connects to. The historical `backfill_blocks_v1` command overrides this per run via its `--network` flag.
+- **Description:** Which [Bittensor network](https://docs.learnbittensor.org/concepts/bittensor-networks) the live scheduler (`block_tasks_v1`) connects to, by name or as a `ws://` / `wss://` endpoint: the main endpoint of [its pool](#chain-endpoints-and-fallbacks). The historical `backfill_blocks_v1` command overrides this per run via its `--network` flag.
 
 ```python
 BITTENSOR_NETWORK = "finney"
+```
+
+---
+
+### `BITTENSOR_FALLBACK_ENDPOINTS`
+- **Type:** `list[str]` or `None`
+- **Default:** `None`, no fallback endpoints
+- **Description:** Endpoints of the `BITTENSOR_NETWORK` chain the live scheduler reads when the main endpoint fails, in order; see [Chain endpoints and fallbacks](#chain-endpoints-and-fallbacks). Unset, `None` or empty, the scheduler reads the main endpoint alone.
+
+```python
+BITTENSOR_FALLBACK_ENDPOINTS = ["wss://backup-1.example:443", "wss://backup-2.example:443"]
+```
+
+---
+
+### `BLOCK_DUMPER_RPC_TIMEOUT`
+- **Type:** `float`
+- **Default:** `10.0`
+- **Description:** Seconds one chain head read of the live scheduler may take, connecting included. A read that runs out of time fails its endpoint, which then sits out a cooldown.
+
+```python
+BLOCK_DUMPER_RPC_TIMEOUT = 10.0
 ```
 
 ---

@@ -1,0 +1,163 @@
+"""Chain reads with a deadline, each sent to the first endpoint of an `EndpointPool` that answers."""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections.abc import Awaitable, Callable
+from typing import Final, Generic, TypeVar
+
+import bittensor
+from websockets.exceptions import WebSocketException
+
+from abstract_block_dumper._internal.providers.endpoint_pool import (
+    REFUSAL_WAIT_CEILING_SECONDS,
+    Endpoint,
+    EndpointFailure,
+    EndpointPool,
+)
+from abstract_block_dumper._internal.providers.substrate_session import (
+    AsyncClient,
+    DeadlineExceededError,
+    SubstrateSession,
+)
+
+IDLE_CLOSE_SECONDS: Final = 300.0
+"""How long a connection nobody reads through stays open, such as a backup's after reads return to the main endpoint."""
+
+C = TypeVar("C", bound=AsyncClient)
+T = TypeVar("T")
+
+
+def pinned_client(url: str) -> bittensor.Client:
+    """
+    An SDK client of `url` alone, without fallback or archive endpoints of the SDK's own.
+
+    `url` is a network name or a `ws://` / `wss://` endpoint.
+    """
+    return bittensor.Client(network=url, fallback_endpoints=[], archive_endpoints=[])
+
+
+class SubstrateReader(Generic[C]):
+    """
+    Runs chain reads through the endpoints of a pool, each read within a deadline counted from its start.
+
+    A read goes to the first endpoint in the pool's order. When that endpoint cannot be connected
+    to, refuses this source or drops the connection, it fails and the same read goes on to the
+    next endpoint, each endpoint at most once, while the deadline lasts. A read that runs out of
+    time fails the endpoint it was waiting on and raises `TimeoutError`; when every endpoint
+    fails, the read raises the last endpoint's error. An error an endpoint answered with, such
+    as `bittensor.ChainError`, belongs to the read: it fails no endpoint and is raised as is.
+
+    The reader keeps one connection per endpoint and closes one nobody read through for
+    `idle_close_seconds`. Reads run one at a time; the deadline starts once a read's turn comes.
+    """
+
+    def __init__(
+        self,
+        pool: EndpointPool,
+        *,
+        timeout: float,
+        client_factory: Callable[[str], C],
+        idle_close_seconds: float = IDLE_CLOSE_SECONDS,
+        monotonic: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        """Read through `pool`, `timeout` seconds per read, with SDK clients `client_factory` makes from URLs."""
+        self.pool = pool
+        self.timeout = timeout
+        self._client_factory = client_factory
+        self._idle_close_seconds = idle_close_seconds
+        self._monotonic = monotonic
+        self._sleep = sleep
+        self._lock = threading.Lock()
+        self._sessions: dict[Endpoint, SubstrateSession[C]] = {}
+        self._last_used: dict[Endpoint, float] = {}
+
+    def read(self, read: Callable[[C], Awaitable[T]]) -> T:
+        """Run `read` against the client of one endpoint and return its result."""
+        with self._lock:
+            self._close_idle_sessions()
+            deadline = self._monotonic() + self.timeout
+            refusal_wait_left = REFUSAL_WAIT_CEILING_SECONDS
+            last_error: BaseException | None = None
+            for endpoint in self.pool.attempt_order():
+                if deadline <= self._monotonic():
+                    break
+                session = self._sessions.get(endpoint)
+                if session is None or not session.usable:
+                    # Waiting out a refusal is not the read's time: the endpoint asked for it.
+                    wait = min(self.pool.connect_delay(endpoint), refusal_wait_left)
+                    if wait > 0:
+                        self._sleep(wait)
+                        refusal_wait_left -= wait
+                        deadline += wait
+                    session = SubstrateSession(self._client_factory(endpoint.url))
+                    self._sessions[endpoint] = session
+                try:
+                    result = session.run(read, timeout=deadline - self._monotonic())
+                except BaseException as error:
+                    failure = _endpoint_failure(error)
+                    self._after_error(endpoint, session, error, failure)
+                    if failure is None:
+                        raise
+                    if isinstance(error, DeadlineExceededError):
+                        msg = (
+                            f"Chain endpoint {endpoint.role} ({endpoint.display_url}) of pool {self.pool.name!r} "
+                            f"did not finish the read within {self.timeout:g} s"
+                        )
+                        raise TimeoutError(msg) from error
+                    last_error = error
+                    continue
+                self._last_used[endpoint] = self._monotonic()
+                self.pool.succeeded(endpoint)
+                return result
+            if last_error is None:
+                msg = f"No time was left to read from pool {self.pool.name!r}"
+                raise TimeoutError(msg)
+            raise last_error
+
+    def close(self) -> None:
+        """Close every connection; the next read opens a new one."""
+        with self._lock:
+            for endpoint in list(self._sessions):
+                self._drop_session(endpoint)
+
+    def _after_error(
+        self,
+        endpoint: Endpoint,
+        session: SubstrateSession[C],
+        error: BaseException,
+        failure: EndpointFailure | None,
+    ) -> None:
+        """Fail the endpoint for its own failures, and keep its connection only after an error it answered with."""
+        if failure is not None:
+            retry_after = error.retry_after if isinstance(error, bittensor.RpcPolicyError) else None
+            self.pool.failed(endpoint, failure, retry_after=retry_after)
+        if failure is None and isinstance(error, bittensor.ChainError) and session.usable:
+            self._last_used[endpoint] = self._monotonic()
+            return
+        self._drop_session(endpoint)
+
+    def _close_idle_sessions(self) -> None:
+        now = self._monotonic()
+        for endpoint in list(self._sessions):
+            if now - self._last_used.get(endpoint, now) >= self._idle_close_seconds:
+                self._drop_session(endpoint)
+
+    def _drop_session(self, endpoint: Endpoint) -> None:
+        session = self._sessions.pop(endpoint, None)
+        self._last_used.pop(endpoint, None)
+        if session is not None:
+            session.abandon()
+
+
+def _endpoint_failure(error: BaseException) -> EndpointFailure | None:
+    """The endpoint's failure `error` shows, or None when the error is not the endpoint's."""
+    if isinstance(error, bittensor.RpcPolicyError):
+        return EndpointFailure.REFUSED
+    if isinstance(error, TimeoutError):
+        return EndpointFailure.TIMEOUT
+    if isinstance(error, (bittensor.RpcConnectionError, OSError, WebSocketException)):
+        return EndpointFailure.CONNECTION
+    return None

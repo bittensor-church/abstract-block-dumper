@@ -1,36 +1,33 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Final
 
-import bittensor as bt
-import structlog
+import bittensor
 
-import abstract_block_dumper._internal.services.utils as abd_utils
+from abstract_block_dumper._internal.providers.endpoint_pool import EndpointPool
+from abstract_block_dumper._internal.providers.substrate_reader import SubstrateReader, pinned_client
 
 if TYPE_CHECKING:
     import types
 
-logger = structlog.get_logger(__name__)
+DEFAULT_READ_TIMEOUT_SECONDS: Final = 10.0
+"""How long one chain head read may take, connecting included; see `BLOCK_DUMPER_RPC_TIMEOUT`."""
 
-
-# Blocks older than this threshold from current head require archive network
-ARCHIVE_BLOCK_THRESHOLD = 300
+SCHEDULER_POOL_NAME: Final = "scheduler"
 
 
 class BittensorConnectionClient:
     """
-    Manages connections to regular and archive Bittensor subtensor networks.
+    Reads the chain heads the scheduler follows, through a pool of endpoints of one chain.
 
     Supports context manager protocol for safe connection cleanup:
-        with BittensorConnectionClient(network="finney") as client:
-            block = client.subtensor.block
+        with bittensor_connection_client_factory("finney") as client:
+            block = client.get_block()
     """
 
-    def __init__(self, network: str) -> None:
-        self.network = network
-        self._subtensor: bt.Subtensor | None = None
-        self._archive_subtensor: bt.Subtensor | None = None
-        self._current_block_cache: int | None = None
+    def __init__(self, reader: SubstrateReader[bittensor.Client]) -> None:
+        self._reader = reader
 
     def __enter__(self) -> BittensorConnectionClient:
         """Context manager entry."""
@@ -46,23 +43,8 @@ class BittensorConnectionClient:
         self.close()
 
     def close(self) -> None:
-        """Close all subtensor connections to prevent memory leaks."""
-        if self._subtensor is not None:
-            try:
-                self._subtensor.close()
-            except Exception:
-                logger.warning("Error closing subtensor connection", exc_info=True)
-            self._subtensor = None
-
-        if self._archive_subtensor is not None:
-            try:
-                self._archive_subtensor.close()
-            except Exception:
-                logger.warning("Error closing archive subtensor connection", exc_info=True)
-            self._archive_subtensor = None
-
-        self._current_block_cache = None
-        logger.debug("Subtensor connections closed")
+        """Close every chain connection; the next read opens a new one."""
+        self._reader.close()
 
     def get_block(self, *, finalized: bool = False) -> int:
         """
@@ -71,58 +53,30 @@ class BittensorConnectionClient:
         Each call reads the chain directly, so the caller always sees where the
         chain is now rather than the next entry of a buffered stream.
         """
-        return self.subtensor.finalized_block if finalized else self.subtensor.block
+        return self._reader.read(_finalized_head if finalized else _latest_head)
 
-    def get_for_block(self, block_number: int) -> bt.Subtensor:
-        """Get the appropriate subtensor client for the given block number."""
-        raise NotImplementedError
 
-    @property
-    def subtensor(self) -> bt.Subtensor:
-        """Get the regular subtensor connection, creating it if needed."""
-        if self._subtensor is None:
-            self._subtensor = abd_utils.get_bittensor_client(self.network)
-        return self._subtensor
+def bittensor_connection_client_factory(
+    network: str,
+    fallback_endpoints: Sequence[str] = (),
+    read_timeout: float = DEFAULT_READ_TIMEOUT_SECONDS,
+) -> BittensorConnectionClient:
+    """
+    Build a client reading `network` first and its `fallback_endpoints` in order when it fails.
 
-    @subtensor.setter
-    def subtensor(self, value: bt.Subtensor | None) -> None:
-        """Set or reset the subtensor connection."""
-        self._subtensor = value
+    Args:
+        network: Bittensor network name or a `ws://` / `wss://` endpoint: the main endpoint.
+        fallback_endpoints: Endpoints of the same chain, in the order reads fall back to them.
+        read_timeout: Seconds one read may take, connecting included.
 
-    @property
-    def archive_subtensor(self) -> bt.Subtensor:
-        """Get the archive subtensor connection, creating it if needed."""
-        if self._archive_subtensor is None:
-            self._archive_subtensor = abd_utils.get_bittensor_client("archive")
-        return self._archive_subtensor
+    """
+    pool = EndpointPool(SCHEDULER_POOL_NAME, [network, *fallback_endpoints])
+    return BittensorConnectionClient(SubstrateReader(pool, timeout=read_timeout, client_factory=pinned_client))
 
-    @archive_subtensor.setter
-    def archive_subtensor(self, value: bt.Subtensor | None) -> None:
-        """Set or reset the archive subtensor connection."""
-        self._archive_subtensor = value
 
-    def get_subtensor_for_block(self, block_number: int) -> bt.Subtensor:
-        """
-        Get the appropriate subtensor for the given block number.
+async def _latest_head(client: bittensor.Client) -> int:
+    return await client.block()
 
-        Uses archive network for blocks older than ARCHIVE_BLOCK_THRESHOLD
-        from the current head.
-        """
-        if self._current_block_cache is None:
-            self._current_block_cache = self.subtensor.block
 
-        blocks_behind = self._current_block_cache - block_number
-
-        if blocks_behind > ARCHIVE_BLOCK_THRESHOLD:
-            logger.debug(
-                "Using archive network for old block",
-                block_number=block_number,
-                blocks_behind=blocks_behind,
-            )
-            return self.archive_subtensor
-        return self.subtensor
-
-    def refresh_connections(self) -> None:
-        """Close and reset all subtensor connections to force re-establishment."""
-        self.close()
-        logger.info("Subtensor connections refreshed")
+async def _finalized_head(client: bittensor.Client) -> int:
+    return await client.finalized_block()

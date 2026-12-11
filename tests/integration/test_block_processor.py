@@ -1,5 +1,3 @@
-from unittest.mock import patch
-
 import pytest
 
 from abstract_block_dumper._internal.services.block_source import LATEST_BLOCK_SOURCE
@@ -8,12 +6,8 @@ from abstract_block_dumper.models import TaskAttempt
 
 
 @pytest.mark.django_db
-@patch("abstract_block_dumper._internal.services.utils.get_bittensor_client")
-def test_complete_e2e_workflow(mock_get_bittensor_client, setup_test_tasks) -> None:
+def test_complete_e2e_workflow(setup_test_tasks) -> None:
     block_number = 300
-    mock_subtensor = mock_get_bittensor_client.return_value
-    mock_subtensor.block = block_number
-
     scheduler = task_scheduler_factory()
     scheduler.last_processed_blocks = {LATEST_BLOCK_SOURCE: block_number - 1}
     scheduler.block_processor.process_block(block_number)
@@ -29,12 +23,8 @@ def test_complete_e2e_workflow(mock_get_bittensor_client, setup_test_tasks) -> N
 
 
 @pytest.mark.django_db
-@patch("abstract_block_dumper._internal.services.utils.get_bittensor_client")
-def test_block_processing_flow(mock_get_bittensor_client, setup_test_tasks):
+def test_block_processing_flow(setup_test_tasks):
     current_block = 100
-
-    mock_subtensor = mock_get_bittensor_client.return_value
-    mock_subtensor.block = current_block
 
     # Create scheduler and process block
     scheduler = task_scheduler_factory()

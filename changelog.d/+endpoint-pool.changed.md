@@ -1,0 +1,1 @@
+`BLOCK_DUMPER_RPC_TIMEOUT` now bounds every chain head read of the live scheduler, connecting included, and defaults to 10 seconds. A silent endpoint used to hold the scheduler for about five minutes of SDK retries.

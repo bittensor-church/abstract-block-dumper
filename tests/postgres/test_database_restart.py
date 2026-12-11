@@ -28,7 +28,7 @@ from abstract_block_dumper._internal.services.backfill_scheduler import backfill
 from abstract_block_dumper._internal.services.scheduler import task_scheduler_factory
 from abstract_block_dumper.models import TaskAttempt
 from abstract_block_dumper.v1.decorators import block_task
-from tests.conftest import MockedSubtensor
+from tests.fake_chain import FakeChain
 
 pytestmark = pytest.mark.skipif(
     settings.DATABASES["default"]["ENGINE"] != "django.db.backends.postgresql",
@@ -62,10 +62,10 @@ def record_block_task():
 
 
 @pytest.fixture
-def subtensor() -> Iterator[MockedSubtensor]:
-    subtensor = MockedSubtensor(current_block=101)
-    with patch("abstract_block_dumper._internal.services.utils.get_bittensor_client", return_value=subtensor):
-        yield subtensor
+def chain() -> Iterator[FakeChain]:
+    chain = FakeChain(head=101)
+    with patch("abstract_block_dumper._internal.providers.bittensor_client.pinned_client", chain.client):
+        yield chain
 
 
 @pytest.fixture
@@ -133,14 +133,14 @@ def _run_scheduler(between_ticks: list[Callable[[], None]]) -> None:
     indirect=["connection_lifetime"],
 )
 def test_scheduler_resumes_after_a_database_restart(
-    record_block_task, subtensor, connection_lifetime, restart_database, database_restarts, expected_errors
+    record_block_task, chain, connection_lifetime, restart_database, database_restarts, expected_errors
 ):
     with structlog.testing.capture_logs() as logs:
         _run_scheduler(
             [
                 restart_database,
-                lambda: subtensor.set_current_block(102),
-                lambda: subtensor.set_current_block(103),
+                lambda: setattr(chain, "head", 102),
+                lambda: setattr(chain, "head", 103),
             ]
         )
 
@@ -150,7 +150,7 @@ def test_scheduler_resumes_after_a_database_restart(
 
 
 @pytest.mark.django_db
-def test_scheduler_keeps_the_connection_of_an_enclosing_transaction(record_block_task, subtensor):
+def test_scheduler_keeps_the_connection_of_an_enclosing_transaction(record_block_task, chain):
     with structlog.testing.capture_logs() as logs:
         _run_scheduler([])
 
@@ -161,7 +161,7 @@ def test_scheduler_keeps_the_connection_of_an_enclosing_transaction(record_block
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("connection_lifetime", [(0, False)], indirect=True)
 def test_backfill_resumes_after_a_database_restart(
-    record_block_task, subtensor, connection_lifetime, restart_database, database_restarts
+    record_block_task, chain, connection_lifetime, restart_database, database_restarts
 ):
     sleeps = iter([restart_database])
     scheduler = backfill_scheduler_factory(from_block=101, to_block=103, rate_limit=1)
