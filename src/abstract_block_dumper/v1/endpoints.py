@@ -14,7 +14,8 @@ Example:
     block = reader.read(head)
 
 `EndpointPool` only chooses endpoints, so a project can drive it from a transport of its own,
-such as an EVM JSON-RPC provider, reporting each outcome with `succeeded` or `failed`.
+such as an EVM JSON-RPC provider, reporting each outcome with `succeeded` or `failed`; such a
+transport fails an endpoint that ran out of time only if it had `TIMEOUT_BLAME_SHARE` of it.
 
 """
 
@@ -25,6 +26,7 @@ from abstract_block_dumper._internal.providers.endpoint_pool import (
     redacted_url,
 )
 from abstract_block_dumper._internal.providers.substrate_reader import (
+    TIMEOUT_BLAME_SHARE,
     BlockNotOnEndpointError,
     ChainReadTimeoutError,
     SubstrateReader,
@@ -32,6 +34,7 @@ from abstract_block_dumper._internal.providers.substrate_reader import (
 )
 
 __all__ = [
+    "TIMEOUT_BLAME_SHARE",
     "BlockNotOnEndpointError",
     "ChainReadTimeoutError",
     "Endpoint",
