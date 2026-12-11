@@ -29,6 +29,15 @@ C = TypeVar("C", bound=AsyncClient)
 T = TypeVar("T")
 
 
+class ChainReadTimeoutError(bittensor.RpcConnectionError, TimeoutError):
+    """
+    A chain read that did not finish within its deadline.
+
+    It is an `RpcConnectionError`, so code that handles a read the SDK's transport could not
+    complete handles a read that ran out of time the same way.
+    """
+
+
 def pinned_client(url: str) -> bittensor.Client:
     """
     An SDK client of `url` alone, without fallback or archive endpoints of the SDK's own.
@@ -45,7 +54,7 @@ class SubstrateReader(Generic[C]):
     A read goes to the first endpoint in the pool's order. When that endpoint cannot be connected
     to, refuses this source or drops the connection, it fails and the same read goes on to the
     next endpoint, each endpoint at most once, while the deadline lasts. A read that runs out of
-    time fails the endpoint it was waiting on and raises `TimeoutError`; when every endpoint
+    time fails the endpoint it was waiting on and raises `ChainReadTimeoutError`; when every endpoint
     fails, the read raises the last endpoint's error. An error an endpoint answered with, such
     as `bittensor.ChainError`, belongs to the read: it fails no endpoint and is raised as is.
 
@@ -106,7 +115,7 @@ class SubstrateReader(Generic[C]):
                             f"Chain endpoint {endpoint.role} ({endpoint.display_url}) of pool {self.pool.name!r} "
                             f"did not finish the read within {self.timeout:g} s"
                         )
-                        raise TimeoutError(msg) from error
+                        raise ChainReadTimeoutError(msg) from error
                     last_error = error
                     continue
                 self._last_used[endpoint] = self._monotonic()
@@ -114,7 +123,7 @@ class SubstrateReader(Generic[C]):
                 return result
             if last_error is None:
                 msg = f"No time was left to read from pool {self.pool.name!r}"
-                raise TimeoutError(msg)
+                raise ChainReadTimeoutError(msg)
             raise last_error
 
     def close(self) -> None:

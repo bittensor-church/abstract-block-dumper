@@ -24,6 +24,18 @@ from abstract_block_dumper._internal.providers.endpoint_pool import (
     EndpointPool,
     redacted_url,
 )
-from abstract_block_dumper._internal.providers.substrate_reader import SubstrateReader, pinned_client
+from abstract_block_dumper._internal.providers.substrate_reader import (
+    ChainReadTimeoutError,
+    SubstrateReader,
+    pinned_client,
+)
 
-__all__ = ["Endpoint", "EndpointFailure", "EndpointPool", "SubstrateReader", "pinned_client", "redacted_url"]
+__all__ = [
+    "ChainReadTimeoutError",
+    "Endpoint",
+    "EndpointFailure",
+    "EndpointPool",
+    "SubstrateReader",
+    "pinned_client",
+    "redacted_url",
+]

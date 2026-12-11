@@ -141,8 +141,9 @@ the main endpoint alone; the SDK's own public endpoints are never added.
 - **Switching.** An endpoint fails a read when it cannot be connected to, refuses this source
   (HTTP 429 or 403, or a policy error), drops the connection or does not finish the read within
   `BLOCK_DUMPER_RPC_TIMEOUT`, connecting included. A failure skips the endpoint for a cooldown,
-  and the read goes on to the next endpoint while time is left, each endpoint at most once. An
-  error the endpoint answered with, such as an unknown block, fails no endpoint.
+  and the read goes on to the next endpoint while time is left, each endpoint at most once. A read
+  that runs out of time raises `ChainReadTimeoutError`, a `bittensor.RpcConnectionError`. An error
+  the endpoint answered with, such as an unknown block, fails no endpoint.
 - **Cooldown.** 1 minute after the first failure, doubled with each further failure in a row
   up to 10 minutes, and at least the `Retry-After` of a refusal. A read the endpoint finishes
   ends its cooldown.
