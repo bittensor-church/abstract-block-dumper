@@ -29,6 +29,7 @@ from abstract_block_dumper._internal.providers.substrate_reader import (
     TIMEOUT_BLAME_SHARE,
     BlockNotOnEndpointError,
     ChainReadTimeoutError,
+    EndpointFaultError,
     SubstrateReader,
     pinned_client,
 )
@@ -38,6 +39,7 @@ __all__ = [
     "BlockNotOnEndpointError",
     "ChainReadTimeoutError",
     "Endpoint",
+    "EndpointFaultError",
     "EndpointFailure",
     "EndpointPool",
     "SubstrateReader",

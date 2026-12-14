@@ -6,7 +6,9 @@ import asyncio
 from dataclasses import dataclass, field
 
 import bittensor
+from bittensor._substrate import _public_request_error
 from bittensor._transport.errors import SubstrateRequestException
+from bittensor._transport.rpc import classify_rpc_error
 from websockets.datastructures import Headers
 from websockets.exceptions import InvalidStatus
 from websockets.http11 import Response
@@ -20,7 +22,8 @@ class FakeChain:
     An endpoint in `unreachable` fails to connect, one in `refusing` refuses this source with the
     `Retry-After` it maps to, and one in `silent` connects but never answers a read. One in
     `rejecting_reconnects` fails reads as the SDK does once a proxy rejects its reconnects with
-    HTTP 503, and one in `heads` has blocks only up to the head it maps to.
+    HTTP 503, one in `erring` answers every read with a JSON-RPC internal error, and one in `heads`
+    has blocks only up to the head it maps to.
     """
 
     head: int = 1000
@@ -29,6 +32,7 @@ class FakeChain:
     refusing: dict[str, str | None] = field(default_factory=dict)
     silent: set[str] = field(default_factory=set)
     rejecting_reconnects: set[str] = field(default_factory=set)
+    erring: set[str] = field(default_factory=set)
     heads: dict[str, int] = field(default_factory=dict)
     connections: list[str] = field(default_factory=list)
     reads: list[str] = field(default_factory=list)
@@ -78,7 +82,20 @@ class FakeChainClient:
             await asyncio.Event().wait()
         if self.url in self.chain.rejecting_reconnects:
             raise _rejected_reconnect_error()
+        if self.url in self.chain.erring:
+            raise _error_answer({"code": -32603, "message": "Internal error"})
         self.chain.reads.append(self.url)
+
+
+def _error_answer(error: dict[str, object]) -> Exception:
+    """The error `RpcSubstrate` raises for a JSON-RPC error answer, built by the SDK's own functions."""
+    try:
+        try:
+            raise classify_rpc_error(error)
+        except SubstrateRequestException as answer:
+            raise _public_request_error(answer) from answer
+    except Exception as public:  # noqa: BLE001
+        return public
 
 
 def _rejected_reconnect_error() -> bittensor.ChainError:

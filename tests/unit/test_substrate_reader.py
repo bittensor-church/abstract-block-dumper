@@ -3,7 +3,12 @@ import time
 import bittensor
 import pytest
 
-from abstract_block_dumper.v1.endpoints import BlockNotOnEndpointError, EndpointPool, SubstrateReader
+from abstract_block_dumper.v1.endpoints import (
+    BlockNotOnEndpointError,
+    EndpointFaultError,
+    EndpointPool,
+    SubstrateReader,
+)
 from tests.fake_chain import FakeChain, FakeChainClient
 
 MAIN = "wss://main.example:443"
@@ -265,3 +270,22 @@ def test_an_endpoint_left_with_the_end_of_the_read_time_is_not_failed_for_runnin
     assert [endpoint.role for endpoint in pool.attempt_order()] == ["backup-1", "main"]
     assert reader.read(_head) == 1000
     assert chain.reads == [BACKUP]
+
+
+def test_a_read_that_reports_an_endpoint_fault_fails_the_endpoint_and_moves_the_read_on(chain, clock):
+    chain.erring.add(MAIN)
+    reader = _reader(chain, clock, [MAIN, BACKUP])
+
+    async def head(client: FakeChainClient) -> int:
+        try:
+            return await client.block()
+        except bittensor.ChainError as error:
+            raise EndpointFaultError(str(error)) from error
+
+    assert reader.read(head) == 1000
+    clock.now = 30.0
+    reader.read(head)
+
+    assert chain.connections == [MAIN, BACKUP]
+    assert [endpoint.role for endpoint in reader.pool.attempt_order()] == ["backup-1", "main"]
+    assert _wait_for_closes(chain, 1) == [MAIN]

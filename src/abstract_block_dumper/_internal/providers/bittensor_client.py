@@ -1,13 +1,17 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Sequence
 from typing import TYPE_CHECKING, Final
 
 import bittensor
 from bittensor.settings import resolve_endpoint
 
 from abstract_block_dumper._internal.providers.endpoint_pool import EndpointPool
-from abstract_block_dumper._internal.providers.substrate_reader import SubstrateReader, pinned_client
+from abstract_block_dumper._internal.providers.substrate_reader import (
+    EndpointFaultError,
+    SubstrateReader,
+    pinned_client,
+)
 
 if TYPE_CHECKING:
     import types
@@ -81,8 +85,16 @@ def bittensor_connection_client_factory(
 
 
 async def _latest_head(client: bittensor.Client) -> int:
-    return await client.block()
+    return await _answered_head(client.block())
 
 
 async def _finalized_head(client: bittensor.Client) -> int:
-    return await client.finalized_block()
+    return await _answered_head(client.finalized_block())
+
+
+async def _answered_head(head_read: Awaitable[int]) -> int:
+    try:
+        return await head_read
+    except bittensor.ChainError as error:
+        # A head read takes no parameters, so an error answer to it shows the endpoint cannot serve reads.
+        raise EndpointFaultError(str(error)) from error

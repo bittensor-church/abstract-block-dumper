@@ -138,14 +138,16 @@ The scheduler reads the chain heads from `BITTENSOR_NETWORK`, the main endpoint,
 `BITTENSOR_FALLBACK_ENDPOINTS`, its backups, in that order. Without fallback endpoints it reads
 the main endpoint alone; the SDK's own public endpoints are never added.
 
-- **Switching.** An endpoint fails a read when it cannot be connected to or reconnected to,
-  refuses this source (HTTP 429 or 403, or a policy error), drops the connection or does not
-  finish the read within `BLOCK_DUMPER_RPC_TIMEOUT`, connecting included. A failure skips the
+- **Switching.** An endpoint fails a read when it cannot be connected to or reconnected to, refuses
+  this source (HTTP 429 or 403, or a policy error), drops the connection, answers a head read with
+  an error, or does not finish the read within `BLOCK_DUMPER_RPC_TIMEOUT`, connecting included: a
+  head read takes no parameters, so any error answer to it, such as a JSON-RPC `Internal error`
+  from an overloaded node or a proxy, shows the endpoint cannot serve reads. A failure skips the
   endpoint for a cooldown, and the read goes on to the next endpoint while time is left, each
   endpoint at most once. A read that runs out of time raises `ChainReadTimeoutError`, a
   `bittensor.RpcConnectionError`; it fails the endpoint only if that endpoint had at least half of
-  the time. An endpoint without the block a read asks for passes the read on without failing.
-  Any other error the endpoint answered with fails no endpoint.
+  the time. An endpoint without the block a read asks for passes the read on without failing. Any
+  other error the endpoint answered with fails no endpoint.
 - **Cooldown.** 1 minute after the first failure, doubled with each further failure in a row
   up to 10 minutes, and at least the `Retry-After` of a refusal. A read the endpoint finishes
   ends its cooldown.
@@ -603,7 +605,7 @@ celery -A your_project beat --loglevel=info
   `tasks_given_up_total`, `inflight_tasks`, `queue_messages`, `queue_consumers` and
   `throttled_total`. Endpoint pools add `chain_endpoint_reads_total` and
   `chain_endpoint_failures_total`, labelled with `pool`, `endpoint` (`main`, `backup-1`, ...)
-  and, for failures, `failure` (`timeout`, `refused`, `connection`).
+  and, for failures, `failure` (`timeout`, `refused`, `connection`, `error_answer`).
   The package does not expose an HTTP endpoint; the scheduler and the backfill command are
   separate processes and need their own scrape targets.
 - **Logs.** All logging goes through `structlog` with keyword context such as `block_number`,

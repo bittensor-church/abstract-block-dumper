@@ -45,6 +45,9 @@ class EndpointFailure(StrEnum):
     CONNECTION = "connection"
     """The connection could not be opened, or it broke during the read."""
 
+    ERROR_ANSWER = "error_answer"
+    """The endpoint answered with an error a read that a working endpoint always answers, such as a head read."""
+
 
 @dataclass(frozen=True)
 class Endpoint:

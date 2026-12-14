@@ -48,6 +48,21 @@ def test_head_reads_fall_back_to_the_fallback_endpoints_in_order(chain):
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize(("finalized", "head"), [(False, 1000), (True, 998)], ids=["latest", "finalized"])
+def test_an_error_answer_to_a_head_read_moves_head_reads_to_the_fallback_endpoint(chain, finalized, head):
+    chain.erring.add(MAIN)
+
+    with override_settings(BITTENSOR_NETWORK=MAIN, BITTENSOR_FALLBACK_ENDPOINTS=[BACKUP]):
+        scheduler = task_scheduler_factory()
+
+    heads = [scheduler.bittensor_client.get_block(finalized=finalized) for _ in range(2)]
+
+    assert heads == [head, head]
+    assert chain.connections == [MAIN, BACKUP]
+    assert chain.reads == [BACKUP, BACKUP]
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize("fallback_endpoints", [None, []], ids=["unset", "empty"])
 def test_without_fallback_endpoints_head_reads_use_the_main_endpoint_alone(chain, fallback_endpoints):
     chain.unreachable.add(MAIN)

@@ -58,6 +58,15 @@ class BlockNotOnEndpointError(bittensor.ChainError):
     """
 
 
+class EndpointFaultError(bittensor.ChainError):
+    """
+    An error answer showing that the endpoint cannot serve reads, such as one to a head read.
+
+    A read function raises it, from the `ChainError` the SDK raised, for a read that a working
+    endpoint always answers, so that `SubstrateReader` fails the endpoint and asks the next one.
+    """
+
+
 def pinned_client(url: str) -> bittensor.Client:
     """
     An SDK client of `url` alone, without fallback or archive endpoints of the SDK's own.
@@ -83,7 +92,7 @@ class SubstrateReader(Generic[C]):
     endpoint, and when none has the block, the read raises the last answer. Any other
     `bittensor.ChainError` an endpoint answered with belongs to the read: it fails no endpoint and
     is raised as is. A `ChainError` the SDK raises for a broken connection, such as a reconnect
-    rejected with HTTP 503, fails the endpoint.
+    rejected with HTTP 503, fails the endpoint, and so does `EndpointFaultError`.
 
     The reader keeps one connection per endpoint and closes one nobody read through for
     `idle_close_seconds`. Reads run one at a time; the deadline starts once a read's turn comes.
@@ -207,6 +216,8 @@ def _endpoint_failure(error: BaseException) -> EndpointFailure | None:
         # The SDK raises a reconnect it could not complete, such as a handshake a proxy in front of
         # a restarting node rejects with HTTP 503, as a ChainError caused by the transport's error.
         failure = next(filter(None, map(_transport_failure, _causes(error))), None)
+    if failure is None and isinstance(error, EndpointFaultError):
+        failure = EndpointFailure.ERROR_ANSWER
     return failure
 
 
@@ -223,6 +234,8 @@ def _transport_failure(error: BaseException) -> EndpointFailure | None:
 def _block_not_on_endpoint(error: BaseException) -> bool:
     if isinstance(error, BlockNotOnEndpointError):
         return True
+    if isinstance(error, EndpointFaultError):
+        return False
     return isinstance(error, bittensor.ChainError) and str(error).startswith(SDK_MISSING_BLOCK_MESSAGES)
 
 
