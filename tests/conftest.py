@@ -1,5 +1,6 @@
-from collections.abc import Generator
+from collections.abc import Generator, Iterator
 from typing import Any, NoReturn
+from unittest.mock import patch
 
 import django
 import pytest
@@ -13,6 +14,7 @@ from abstract_block_dumper._internal.services.celery_signals import EXPIRED_MESS
 from abstract_block_dumper.v1.decorators import block_task
 
 from .django_fixtures import *  # noqa: F401, F403
+from .fake_chain import FakeChain
 
 # Ensure Django is set up
 if not settings.configured:
@@ -40,20 +42,6 @@ class MockedBlockProcessor:
             {"stale_after_seconds": stale_after_seconds, "limit": limit, "head_block": head_block}
         )
         return 0
-
-
-class MockedSubtensor:
-    """Mock implementation of bt.Subtensor for testing."""
-
-    def __init__(self, current_block: int = 1000) -> None:
-        self._current_block = current_block
-
-    @property
-    def block(self) -> int:
-        return self._current_block
-
-    def set_current_block(self, block: int) -> None:
-        self._current_block = block
 
 
 @pytest.fixture(autouse=True)
@@ -123,10 +111,8 @@ def mock_block_processor() -> MockedBlockProcessor:
 
 
 @pytest.fixture
-def mock_subtensor() -> MockedSubtensor:
-    return MockedSubtensor(current_block=1000)
-
-
-@pytest.fixture
-def mock_archive_subtensor() -> MockedSubtensor:
-    return MockedSubtensor(current_block=1000)
+def chain() -> Iterator[FakeChain]:
+    """A chain the scheduler's endpoints serve, in place of the SDK clients that would reach real ones."""
+    chain = FakeChain()
+    with patch("abstract_block_dumper._internal.providers.bittensor_client.pinned_client", chain.client):
+        yield chain

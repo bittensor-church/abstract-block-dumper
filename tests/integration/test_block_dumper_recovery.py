@@ -20,6 +20,7 @@ from abstract_block_dumper.v1.decorators import block_task
 from abstract_block_dumper.v1.dumper import BlockDumper, Queue
 from abstract_block_dumper.v1.testing import BrokerCall, MockBrokerContact, use_broker_contact
 from tests.attempt_records import attempt_record
+from tests.fake_chain import FakeChain
 from tests.fatories import TaskAttemptFactory
 
 PENDING = TaskAttempt.Status.PENDING
@@ -95,11 +96,11 @@ def _run_one_sweep(*, head: int = 2000) -> None:
     The test settings start at the current head, so the iteration processes no block and only
     sweeps.
     """
+    chain = FakeChain(head=head)
     with (
-        patch("abstract_block_dumper._internal.services.utils.get_bittensor_client") as get_client,
+        patch("abstract_block_dumper._internal.providers.bittensor_client.pinned_client", chain.client),
         patch("abstract_block_dumper._internal.services.scheduler.time.sleep", side_effect=KeyboardInterrupt),
     ):
-        get_client.return_value.block = head
         task_scheduler_factory().start()
 
 
