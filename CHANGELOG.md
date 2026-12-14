@@ -9,6 +9,27 @@ upcoming release can be found in [changelog.d](changelog.d).
 
 <!-- towncrier release notes start -->
 
+## [0.3.0](https://github.com/bactensor/abstract-block-dumper/releases/tag/v0.3.0) - 2026-12-14
+
+### Removed
+
+- Dropped support for Django older than 5.2. Django 3.2 and 4.2 are past their upstream end of life, and keeping them meant staying on APIs the 6.x series has removed.
+
+### Changed
+
+- Raised the bittensor SDK minimum to 11.3.0. The scheduler now reads the finalized head through the SDK's `finalized_block`, on the same connection it uses for the latest head.
+- `BLOCK_DUMPER_RPC_TIMEOUT` now bounds every chain head read of the live scheduler, connecting included, and defaults to 10 seconds. A silent endpoint used to hold the scheduler for about five minutes of SDK retries. Without `BITTENSOR_FALLBACK_ENDPOINTS`, the live scheduler no longer falls back to the SDK's public endpoints of `finney` (`wss://lite.chain.opentensor.ai:443`, `wss://lite.sub.latent.to:443`); list them in the setting to keep them. The scheduler now refuses to start when a fallback endpoint is not a `ws://` or `wss://` URL, or when `BITTENSOR_NETWORK` is neither a known network name nor such a URL.
+
+### Fixed
+
+- Retries preserve the archive hint and switch to the archive network once the attempt reaches 10 block intervals at its retry time. Stuck-task recovery also uses attempt age when the chain head is unknown. Long `@block_task` backfills now refresh the head every minute, as `BlockDumper` backfills already did.
+
+### Added
+
+- Added `BITTENSOR_FALLBACK_ENDPOINTS`, endpoints of the `BITTENSOR_NETWORK` chain the live scheduler reads when the main endpoint fails. A failed endpoint sits out a cooldown of 1 minute, doubled with each further failure in a row up to 10 minutes, and reads return to the main endpoint once its cooldown is over. Unset, the scheduler reads the main endpoint alone, without the SDK's public endpoints. The pool is public in `abstract_block_dumper.v1.endpoints` (`EndpointPool`, `SubstrateReader`, `ChainReadTimeoutError` for a read past its deadline, `BlockNotOnEndpointError` for a read function to pass a block its endpoint lacks to the next one, and `EndpointFaultError` for a read function to fail an endpoint that answered with an error a working endpoint never gives), with the metrics `block_dumper_chain_endpoint_reads_total` and `block_dumper_chain_endpoint_failures_total`.
+- Added support for Django 6.0 and 6.1. Both are tested against Python 3.12 - 3.14; Django 6.0 dropped Python 3.11, so that combination is not part of the matrix.
+
+
 ## [0.2.1](https://github.com/bactensor/abstract-block-dumper/releases/tag/v0.2.1) - 2026-12-07
 
 ### Fixed
