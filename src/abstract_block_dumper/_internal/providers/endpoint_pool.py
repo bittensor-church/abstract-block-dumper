@@ -48,6 +48,9 @@ class EndpointFailure(StrEnum):
     ERROR_ANSWER = "error_answer"
     """The endpoint answered with an error a read that a working endpoint always answers, such as a head read."""
 
+    BEHIND = "behind"
+    """The endpoint answered a head read with a head behind the one another endpoint of its pool answered."""
+
 
 @dataclass(frozen=True)
 class Endpoint:
@@ -79,10 +82,12 @@ class EndpointPool:
     The endpoints of one chain, main first, each skipped for a cooldown after it fails.
 
     A failure skips the endpoint for `first_cooldown` seconds, doubled with each further failure
-    in a row up to `max_cooldown`, and never for less than the `Retry-After` of a refusal. A read
-    that succeeds ends the endpoint's cooldown and its run of failures. Reads go to the first
-    endpoint out of cooldown, so they return to the main endpoint once its cooldown is over, and
-    when every endpoint is in cooldown, to the one whose cooldown ends first.
+    in a row up to `max_cooldown`, and never for less than the `Retry-After` of a refusal. An
+    endpoint whose chain head is behind another endpoint's fails the same way, as
+    `EndpointFailure.BEHIND`: `HeadWatch` tells when. A read that succeeds ends the endpoint's
+    cooldown and its run of failures. Reads go to the first endpoint out of cooldown, so they
+    return to the main endpoint once its cooldown is over, and when every endpoint is in
+    cooldown, to the one whose cooldown ends first.
 
     The pool only chooses: callers open connections, run reads and report every outcome with
     `succeeded` or `failed`. Thread-safe.
@@ -132,6 +137,12 @@ class EndpointPool:
                 key=lambda endpoint: self._health[endpoint].cooldown_until,
             )
             return ready + cooling
+
+    def ready_endpoints(self) -> list[Endpoint]:
+        """Endpoints out of cooldown, by position."""
+        with self._lock:
+            now = self._monotonic()
+            return [endpoint for endpoint in self.endpoints if self._health[endpoint].cooldown_until <= now]
 
     def connect_delay(self, endpoint: Endpoint) -> float:
         """Seconds to wait before a new connection to `endpoint` because it refused this source, or 0."""

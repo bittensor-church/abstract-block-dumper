@@ -7,6 +7,7 @@ import bittensor
 from bittensor.settings import resolve_endpoint
 
 from abstract_block_dumper._internal.providers.endpoint_pool import EndpointPool
+from abstract_block_dumper._internal.providers.head_watch import HeadWatch
 from abstract_block_dumper._internal.providers.substrate_reader import (
     EndpointFaultError,
     SubstrateReader,
@@ -26,6 +27,8 @@ class BittensorConnectionClient:
     """
     Reads the chain heads the scheduler follows, through a pool of endpoints of one chain.
 
+    A head comes from the first endpoint that is not behind the others: see `SubstrateReader.read_head`.
+
     Supports context manager protocol for safe connection cleanup:
         with bittensor_connection_client_factory("finney") as client:
             block = client.get_block()
@@ -33,6 +36,9 @@ class BittensorConnectionClient:
 
     def __init__(self, reader: SubstrateReader[bittensor.Client]) -> None:
         self._reader = reader
+        # The finalized head trails the latest one, so each is compared across endpoints on its own.
+        self._latest_watch = HeadWatch()
+        self._finalized_watch = HeadWatch()
 
     def __enter__(self) -> BittensorConnectionClient:
         """Context manager entry."""
@@ -58,7 +64,9 @@ class BittensorConnectionClient:
         Each call reads the chain directly, so the caller always sees where the
         chain is now rather than the next entry of a buffered stream.
         """
-        return self._reader.read(_finalized_head if finalized else _latest_head)
+        if finalized:
+            return self._reader.read_head(_finalized_head, self._finalized_watch)
+        return self._reader.read_head(_latest_head, self._latest_watch)
 
 
 def bittensor_connection_client_factory(
@@ -67,7 +75,7 @@ def bittensor_connection_client_factory(
     read_timeout: float = DEFAULT_READ_TIMEOUT_SECONDS,
 ) -> BittensorConnectionClient:
     """
-    Build a client reading `network` first and its `fallback_endpoints` in order when it fails.
+    Build a client reading `network` first and its `fallback_endpoints` in order when it fails or is behind them.
 
     Args:
         network: Bittensor network name or a `ws://` / `wss://` endpoint: the main endpoint.

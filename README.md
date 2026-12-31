@@ -148,6 +148,15 @@ the main endpoint alone; the SDK's own public endpoints are never added.
   `bittensor.RpcConnectionError`; it fails the endpoint only if that endpoint had at least half of
   the time. An endpoint without the block a read asks for passes the read on without failing. Any
   other error the endpoint answered with fails no endpoint.
+- **An endpoint that is behind.** A node that has stopped taking in blocks, or is catching up
+  with the chain, still answers a head read, with an old head. So when the head an endpoint
+  answers has not risen for 36 seconds, or is more than 2 blocks below a head the scheduler
+  already read, the same read asks the other endpoints out of cooldown for theirs, at most every
+  30 seconds and within `BLOCK_DUMPER_RPC_TIMEOUT` of its own. An endpoint more than 2 blocks below the highest answer fails as `behind` and is
+  skipped for a cooldown, and the read returns the head of the first endpoint that is left. An
+  endpoint whose head keeps rising is never compared, so no backup can take reads from it by
+  answering a higher head. On a chain that has stopped, every endpoint answers the same head
+  and none is skipped. The latest and the finalized head are compared on their own.
 - **Cooldown.** 1 minute after the first failure, doubled with each further failure in a row
   up to 10 minutes, and at least the `Retry-After` of a refusal. A read the endpoint finishes
   ends its cooldown.
@@ -158,15 +167,17 @@ the main endpoint alone; the SDK's own public endpoints are never added.
   A new connection to an endpoint that refused this source waits for its `Retry-After`, up to
   20 seconds. The scheduler logs the failed poll and polls again after `BLOCK_DUMPER_POLL_INTERVAL`.
 
-Each switch to another endpoint is logged once, as `Chain reads moved to another endpoint`.
+Each switch to another endpoint is logged once, as `Chain reads moved to another endpoint`, and
+each endpoint found behind as `Chain endpoint is behind another endpoint of its pool`, with both heads.
 Logs and metrics name an endpoint by its role, `main` or `backup-N`, and log its URL without
 credentials, path or query.
 
 The same pool is public in `abstract_block_dumper.v1.endpoints`, for a project that wants it
 for its own chain reads: `EndpointPool` chooses the endpoint and keeps the cooldowns, and
-`SubstrateReader` runs reads against the async `bittensor.Client` with a deadline. A project
-can also drive `EndpointPool` from a transport of its own, such as an EVM JSON-RPC provider,
-reporting each outcome with `succeeded` or `failed`.
+`SubstrateReader` runs reads against the async `bittensor.Client` with a deadline. Its
+`read_head` skips an endpoint that is behind, with a `HeadWatch` the project keeps for each
+head it reads. A project can also drive `EndpointPool` from a transport of its own, such as an
+EVM JSON-RPC provider, reporting each outcome with `succeeded` or `failed`.
 
 ### 4. Start Celery Workers
 In separate terminals, start Celery workers to execute tasks:
@@ -605,7 +616,7 @@ celery -A your_project beat --loglevel=info
   `tasks_given_up_total`, `inflight_tasks`, `queue_messages`, `queue_consumers` and
   `throttled_total`. Endpoint pools add `chain_endpoint_reads_total` and
   `chain_endpoint_failures_total`, labelled with `pool`, `endpoint` (`main`, `backup-1`, ...)
-  and, for failures, `failure` (`timeout`, `refused`, `connection`, `error_answer`).
+  and, for failures, `failure` (`timeout`, `refused`, `connection`, `error_answer`, `behind`).
   The package does not expose an HTTP endpoint; the scheduler and the backfill command are
   separate processes and need their own scrape targets.
 - **Logs.** All logging goes through `structlog` with keyword context such as `block_number`,
