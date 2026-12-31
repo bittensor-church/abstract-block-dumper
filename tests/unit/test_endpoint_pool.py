@@ -57,6 +57,27 @@ def test_a_failed_endpoint_goes_last_until_its_cooldown_ends(pool, clock):
     assert _order(pool) == ["main", "backup-1", "backup-2"]
 
 
+def test_only_endpoints_out_of_cooldown_are_ready(pool, clock):
+    pool.failed(_endpoint(pool, "backup-1"), EndpointFailure.TIMEOUT)
+
+    assert [endpoint.role for endpoint in pool.ready_endpoints()] == ["main", "backup-2"]
+    clock.now = 60.0
+    assert [endpoint.role for endpoint in pool.ready_endpoints()] == ["main", "backup-1", "backup-2"]
+
+
+def test_an_endpoint_behind_the_chain_cools_down_like_one_that_failed(pool, clock):
+    main = _endpoint(pool, "main")
+    pool.failed(main, EndpointFailure.BEHIND)
+    clock.now = 60.0
+    pool.failed(main, EndpointFailure.BEHIND)
+
+    assert pool.connect_delay(main) == 0.0
+    clock.now = 179.9
+    assert _order(pool) == ["backup-1", "backup-2", "main"]
+    clock.now = 180.0
+    assert _order(pool) == ["main", "backup-1", "backup-2"]
+
+
 def test_each_failure_in_a_row_doubles_the_cooldown_up_to_ten_minutes(pool, clock):
     main = _endpoint(pool, "main")
     for cooldown in [60.0, 120.0, 240.0, 480.0, 600.0, 600.0]:

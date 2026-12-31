@@ -23,7 +23,8 @@ class FakeChain:
     `Retry-After` it maps to, and one in `silent` connects but never answers a read. One in
     `rejecting_reconnects` fails reads as the SDK does once a proxy rejects its reconnects with
     HTTP 503, one in `erring` answers every read with a JSON-RPC internal error, and one in `heads`
-    has blocks only up to the head it maps to.
+    has blocks only up to the head it maps to and answers that as its head: an endpoint behind the
+    chain, or one ahead of the other endpoints. Its finalized head trails its head as the chain's does.
     """
 
     head: int = 1000
@@ -64,18 +65,22 @@ class FakeChainClient:
 
     async def block(self) -> int:
         await self._serve_read()
-        return self.chain.head
+        return self._head
 
     async def finalized_block(self) -> int:
         await self._serve_read()
-        return self.chain.finalized_head
+        return self._head - (self.chain.head - self.chain.finalized_head)
 
     async def block_hash(self, number: int) -> str:
         """The hash of block `number`, raising the SDK's error for a block past this endpoint's head."""
         await self._serve_read()
-        if number > self.chain.heads.get(self.url, self.chain.head):
+        if number > self._head:
             raise bittensor.ChainError(f"no block at height {number}")
         return f"0x{number:x}"
+
+    @property
+    def _head(self) -> int:
+        return self.chain.heads.get(self.url, self.chain.head)
 
     async def _serve_read(self) -> None:
         if self.url in self.chain.silent:
