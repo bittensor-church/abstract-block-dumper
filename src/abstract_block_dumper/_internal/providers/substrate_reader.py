@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import threading
 import time
+import weakref
 from collections.abc import Awaitable, Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Final, Generic, TypeVar
@@ -24,6 +26,7 @@ from abstract_block_dumper._internal.providers.substrate_session import (
     DeadlineExceededError,
     SubstrateSession,
 )
+from abstract_block_dumper._internal.services.metrics import increment_endpoint_failures
 
 logger = structlog.get_logger(__name__)
 
@@ -89,6 +92,13 @@ def pinned_client(url: str) -> bittensor.Client:
     return bittensor.Client(network=url, fallback_endpoints=[], archive_endpoints=[])
 
 
+async def client_genesis_hash(client: AsyncClient) -> str | None:
+    """Return the chain's genesis hash from `client`, or None when the client exposes no way to read it."""
+    if isinstance(client, bittensor.Client):
+        return await client._substrate.block_hash(0)
+    return None
+
+
 class SubstrateReader(Generic[C]):
     """
     Runs chain reads through the endpoints of a pool, each read within a deadline counted from its start.
@@ -109,7 +119,10 @@ class SubstrateReader(Generic[C]):
 
     A chain head read goes through `read_head`, which also skips an endpoint that answers but is
     behind the chain: one whose head stands still, or is below a head already returned, while
-    another endpoint of the pool answers a higher one.
+    another endpoint of the pool answers a higher one. Lag cooldowns are stored per `HeadWatch`
+    and passed to the pool as `extra_cooldowns`. On first use of each connection, `chain_identity`
+    (the chain genesis hash by default) is checked so a backup serving another chain fails as
+    `EndpointFaultError`.
 
     The reader keeps one connection per endpoint and closes one nobody read through for
     `idle_close_seconds`. Reads run one at a time; the deadline starts once a read's turn comes.
@@ -122,17 +135,24 @@ class SubstrateReader(Generic[C]):
         timeout: float,
         client_factory: Callable[[str], C],
         idle_close_seconds: float = IDLE_CLOSE_SECONDS,
-        monotonic: Callable[[], float] = time.monotonic,
-        sleep: Callable[[float], None] = time.sleep,
+        monotonic: Callable[[], float] | None = None,
+        sleep: Callable[[float], None] | None = None,
+        chain_identity: Callable[[C], Awaitable[str | None]] | None = client_genesis_hash,
     ) -> None:
         """Read through `pool`, `timeout` seconds per read, with SDK clients `client_factory` makes from URLs."""
         self.pool = pool
         self.timeout = timeout
         self._client_factory = client_factory
         self._idle_close_seconds = idle_close_seconds
-        self._monotonic = monotonic
-        self._sleep = sleep
+        self._monotonic = pool.monotonic if monotonic is None else monotonic
+        self._sleep = (lambda seconds: time.sleep(seconds)) if sleep is None else sleep
+        self._chain_identity = chain_identity
         self._lock = threading.Lock()
+        self._chain_id_lock = threading.Lock()
+        self._expected_chain_id: str | None = None
+        self._chain_id_authoritative = False
+        self._chain_id_epoch = 0
+        self._verified_sessions: weakref.WeakSet[SubstrateSession[C]] = weakref.WeakSet()
         self._sessions: dict[Endpoint, SubstrateSession[C]] = {}
         self._last_used: dict[Endpoint, float] = {}
 
@@ -149,32 +169,56 @@ class SubstrateReader(Generic[C]):
         """
         Run the chain head read `read` and return the head of the first endpoint that is not behind.
 
-        The read goes to the endpoints as in `read`, and while the head of the endpoint that
-        answers keeps rising, that is all. When `watch` finds that this head has stood still, or
-        is below a head already returned, the other endpoints out of cooldown are asked for
-        theirs. Each endpoint whose head is more than the watch's `max_lag_blocks` below the
-        highest answer then fails as `EndpointFailure.BEHIND` and is skipped for its cooldown,
-        and the read returns the head of the first endpoint that is left. When no other endpoint
-        answers a higher head, as on a chain that has stopped, no endpoint fails and the read
-        returns the head it has.
+        The read goes to the endpoints as in `read`, using the pool's order combined with
+        `watch.cooldowns()`. While the head of the endpoint that answers keeps rising, that is
+        all. When `watch` finds that this head has stood still, or is below a head already
+        returned, the other eligible endpoints out of cooldown are asked for theirs concurrently.
+        If the primary endpoint now trails the highest comparison answer by more than
+        `max_lag_blocks`, it is re-read once to avoid blaming it for time skew. Each endpoint
+        still more than `max_lag_blocks` below the highest answer gets a lag cooldown on `watch`
+        and counts as `EndpointFailure.BEHIND`, and the read returns the head of the first
+        endpoint that is left. When no other endpoint answers a higher head, as on a chain that
+        has stopped, no endpoint is marked behind and the read returns the head it has.
 
         The comparison has a deadline of its own, the reader's timeout again for all the other
         endpoints together, because an endpoint that is behind is often slow as well and would
-        leave them none of the read's. A head read that compares can so take twice the timeout.
+        leave them none of the read's. Worst-case blocking time is up to `3 * self.timeout`:
+        the primary read, the concurrent comparison, and the optional warm re-read of the primary
+        when time moved during the comparison (plus up to 20 s refusal wait on the primary read).
         An endpoint that fails the comparison's read fails as in `read`, but the head read does
-        not fail with it. The comparison's reads do not count as reads the endpoints served:
-        they end no cooldown and no run of failures.
+        not fail with it. The comparison's reads do not count as reads the endpoints served.
         """
         with self._lock:
             self._close_idle_sessions()
+            epoch_start = self._current_chain_id_epoch()
+            cooldowns = watch.cooldowns()
+            order = self.pool.attempt_order(extra_cooldowns=cooldowns)
             budget = _Budget(self._monotonic() + self.timeout)
-            endpoint, head = self._answer(read, self.pool.attempt_order(), budget)
-            suspect = watch.observe(endpoint, head, self._monotonic())
-            others = [other for other in self.pool.ready_endpoints() if other != endpoint]
-            if suspect and others:
-                comparison = _Budget(self._monotonic() + self.timeout)
-                endpoint, head = self._first_not_behind(read, watch, {endpoint: head}, others, comparison)
-            self.pool.succeeded(endpoint)
+            endpoint, head = self._answer(read, order, budget)
+            if self._current_chain_id_epoch() != epoch_start:
+                watch.reset()
+                epoch_start = self._current_chain_id_epoch()
+            answered_at = self._monotonic()
+            due = watch.observe(endpoint, head, answered_at)
+            if due:
+                candidates = [
+                    other
+                    for other in self.pool.ready_endpoints(extra_cooldowns=watch.cooldowns())
+                    if other != endpoint
+                    and (
+                        (other in self._sessions and self._sessions[other].usable)
+                        or self.pool.connect_delay(other) == 0.0
+                    )
+                ]
+                if candidates:
+                    selected, selected_head, compared = self._first_not_behind(
+                        read, watch, endpoint, head, answered_at, candidates, epoch_start
+                    )
+                    if compared or selected != endpoint:
+                        self.pool.succeeded(selected, stream=watch)
+                    endpoint, head = selected, selected_head
+            elif not watch.is_suspect(endpoint):
+                self.pool.succeeded(endpoint, stream=watch)
             watch.returned(head)
             return head
 
@@ -183,6 +227,75 @@ class SubstrateReader(Generic[C]):
         with self._lock:
             for endpoint in list(self._sessions):
                 self._drop_session(endpoint)
+
+    def _ensure_session(self, endpoint: Endpoint, budget: _Budget | None = None) -> SubstrateSession[C]:
+        session = self._sessions.get(endpoint)
+        if session is not None and session.usable:
+            return session
+        if session is not None:
+            with self._chain_id_lock:
+                self._verified_sessions.discard(session)
+        if budget is not None:
+            # Waiting out a refusal is not the read's time: the endpoint asked for it.
+            wait = min(self.pool.connect_delay(endpoint), budget.refusal_wait_left)
+            if wait > 0:
+                self._sleep(wait)
+                budget.refusal_wait_left -= wait
+                budget.deadline += wait
+        session = SubstrateSession(self._client_factory(endpoint.url))
+        self._sessions[endpoint] = session
+        return session
+
+    def _current_chain_id_epoch(self) -> int:
+        with self._chain_id_lock:
+            return self._chain_id_epoch
+
+    def _session_verified(self, session: SubstrateSession[C] | None) -> bool:
+        if self._chain_identity is None:
+            return True
+        if session is None:
+            return False
+        with self._chain_id_lock:
+            return session in self._verified_sessions
+
+    def _checked_read(
+        self, endpoint: Endpoint, session: SubstrateSession[C], read: Callable[[C], Awaitable[T]]
+    ) -> Callable[[C], Awaitable[T]]:
+        """Wrap `read` to verify the session's chain identity once before its first read."""
+        chain_identity = self._chain_identity
+        if chain_identity is None:
+            return read
+        with self._chain_id_lock:
+            if session in self._verified_sessions:
+                return read
+
+        async def checked(client: C) -> T:
+            chain_id = await chain_identity(client)
+            if not session.usable:
+                return await read(client)
+            # Only acquire `_chain_id_lock` here — never `self._lock` from inside a session loop.
+            with self._chain_id_lock:
+                if session.usable:
+                    if chain_id is not None:
+                        if endpoint == self.pool.endpoints[0]:
+                            replaced = self._expected_chain_id is not None and self._expected_chain_id != chain_id
+                            self._expected_chain_id = chain_id
+                            self._chain_id_authoritative = True
+                            if replaced:
+                                self._chain_id_epoch += 1
+                                self._verified_sessions.clear()
+                        elif self._expected_chain_id is None:
+                            self._expected_chain_id = chain_id
+                        elif chain_id != self._expected_chain_id:
+                            msg = (
+                                f"Chain endpoint {endpoint.role} ({endpoint.display_url}) serves chain "
+                                f"{chain_id!r}, expected {self._expected_chain_id!r}"
+                            )
+                            raise EndpointFaultError(msg)
+                    self._verified_sessions.add(session)
+            return await read(client)
+
+        return checked
 
     def _answer(
         self, read: Callable[[C], Awaitable[T]], endpoints: Iterable[Endpoint], budget: _Budget
@@ -196,19 +309,10 @@ class SubstrateReader(Generic[C]):
         for endpoint in endpoints:
             if budget.deadline <= self._monotonic():
                 break
-            session = self._sessions.get(endpoint)
-            if session is None or not session.usable:
-                # Waiting out a refusal is not the read's time: the endpoint asked for it.
-                wait = min(self.pool.connect_delay(endpoint), budget.refusal_wait_left)
-                if wait > 0:
-                    self._sleep(wait)
-                    budget.refusal_wait_left -= wait
-                    budget.deadline += wait
-                session = SubstrateSession(self._client_factory(endpoint.url))
-                self._sessions[endpoint] = session
+            session = self._ensure_session(endpoint, budget)
             time_left = budget.deadline - self._monotonic()
             try:
-                result = session.run(read, timeout=time_left)
+                result = session.run(self._checked_read(endpoint, session, read), timeout=time_left)
             except DeadlineExceededError as error:
                 raise self._timed_out(endpoint, time_left) from error
             except BaseException as error:
@@ -229,45 +333,140 @@ class SubstrateReader(Generic[C]):
             raise ChainReadTimeoutError(msg)
         raise last_error
 
+    def _handle_comparison_error(self, endpoint: Endpoint, session: SubstrateSession[C], error: BaseException) -> None:
+        if _block_not_on_endpoint(error):
+            self._last_used[endpoint] = self._monotonic()
+        else:
+            failure = _endpoint_failure(error)
+            self._after_error(endpoint, session, error, failure)
+            if failure is None and not isinstance(error, (bittensor.BittensorError, OSError, WebSocketException)):
+                raise
+        logger.debug(
+            "Chain endpoint did not answer a head comparison",
+            pool=self.pool.name,
+            endpoint=endpoint.role,
+            error=str(error),
+        )
+
     def _first_not_behind(
         self,
         read: Callable[[C], Awaitable[int]],
         watch: HeadWatch,
-        heads: dict[Endpoint, int],
-        others: Iterable[Endpoint],
-        budget: _Budget,
-    ) -> tuple[Endpoint, int]:
+        primary: Endpoint,
+        primary_head: int,
+        answered_at: float,
+        candidates: list[Endpoint],
+        epoch_start: int,
+    ) -> tuple[Endpoint, int, bool]:
         """
-        Add the heads of `others` to `heads`, fail the endpoints behind and return the first one left, with its head.
+        Compare `primary` against `candidates` concurrently and return the first endpoint not behind.
 
-        An endpoint of `others` that does not answer within `budget` takes no part in the comparison.
+        Returns `(endpoint, head, compared)` where `compared` is True when at least two endpoints
+        answered the comparison.
         """
-        for other in others:
-            try:
-                _, heads[other] = self._answer(read, [other], budget)
-            except (bittensor.BittensorError, OSError, WebSocketException) as error:
-                # The comparison is an extra: the head read has its answer. `_answer` recorded the failure.
-                logger.debug(
-                    "Chain endpoint did not answer a head comparison",
+        heads: dict[Endpoint, int] = {primary: primary_head}
+        prior_failures = {endpoint: self.pool.consecutive_failures(endpoint) for endpoint in (primary, *candidates)}
+        sessions: dict[Endpoint, SubstrateSession[C]] = {}
+        futures: dict[Endpoint, concurrent.futures.Future[int]] = {}
+        handled: set[Endpoint] = set()
+        try:
+            for other in candidates:
+                session = self._ensure_session(other, budget=None)
+                try:
+                    future = session.start(self._checked_read(other, session, read))
+                except BaseException:
+                    self._drop_session(other)
+                    raise
+                sessions[other] = session
+                futures[other] = future
+            _, not_done = concurrent.futures.wait(futures.values(), timeout=self.timeout)
+            for other, future in futures.items():
+                if future in not_done:
+                    handled.add(other)
+                    future.cancel()
+                    self._timed_out(other, self.timeout)
+            for other in candidates:
+                if other in handled:
+                    continue
+                handled.add(other)
+                future = futures[other]
+                session = sessions[other]
+                try:
+                    heads[other] = future.result()
+                except BaseException as error:
+                    self._handle_comparison_error(other, session, error)
+                    continue
+                self._last_used[other] = self._monotonic()
+        finally:
+            for other, future in futures.items():
+                if other not in handled:
+                    future.cancel()
+                    self._drop_session(other)
+
+        if self._current_chain_id_epoch() != epoch_start:
+            watch.reset()
+            for endpoint in list(heads):
+                if not self._session_verified(self._sessions.get(endpoint)):
+                    del heads[endpoint]
+            if not heads:
+                msg = f"No endpoint verified for chain {self._expected_chain_id!r} in pool {self.pool.name!r}"
+                raise EndpointFaultError(msg)
+            if primary in heads:
+                watch.observe(primary, heads[primary], self._monotonic())
+            first = next(endpoint for endpoint in self.pool.endpoints if endpoint in heads)
+            return first, heads[first], False
+
+        # Re-read primary once if time moved while candidates answered, so chain growth is not misread as lag.
+        if len(heads) >= 2 and self._monotonic() > answered_at:
+            other_max = max(h for ep, h in heads.items() if ep != primary)
+            if heads[primary] < other_max - watch.max_lag_blocks:
+                primary_session = self._sessions.get(primary)
+                if primary_session is not None and primary_session.usable:
+                    try:
+                        refreshed = primary_session.run(
+                            self._checked_read(primary, primary_session, read), timeout=self.timeout
+                        )
+                    except DeadlineExceededError:
+                        self._timed_out(primary, self.timeout)
+                        del heads[primary]
+                    except BaseException as error:
+                        self._handle_comparison_error(primary, primary_session, error)
+                        del heads[primary]
+                    else:
+                        self._last_used[primary] = self._monotonic()
+                        heads[primary] = refreshed
+                        if refreshed >= other_max - watch.max_lag_blocks:
+                            # Do not judge earlier backup answers against a newer primary read.
+                            watch.observe(primary, refreshed, self._monotonic())
+                            return primary, refreshed, True
+
+        now = self._monotonic()
+        behind = watch.compare(
+            heads,
+            now,
+            prior_failures=prior_failures,
+            complete=len(heads) == len(self.pool.endpoints),
+        )
+        if behind:
+            ahead = max(heads, key=heads.__getitem__)
+            for endpoint in behind:
+                self.pool.clear_failures(endpoint)
+                increment_endpoint_failures(self.pool.name, endpoint.role, EndpointFailure.BEHIND.value)
+                count, until = watch.lag_state(endpoint)
+                cooldown_seconds = max(0.0, until - now)
+                logger.warning(
+                    "Chain endpoint is behind another endpoint of its pool",
                     pool=self.pool.name,
-                    endpoint=other.role,
-                    error=str(error),
+                    endpoint=endpoint.role,
+                    url=endpoint.display_url,
+                    head=heads[endpoint],
+                    ahead_endpoint=ahead.role,
+                    ahead_head=heads[ahead],
+                    failures_in_a_row=count,
+                    cooldown_seconds=cooldown_seconds,
                 )
-        behind = watch.compare(heads, self._monotonic())
-        ahead = max(heads, key=heads.__getitem__)
-        for endpoint in behind:
-            logger.warning(
-                "Chain endpoint is behind another endpoint of its pool",
-                pool=self.pool.name,
-                endpoint=endpoint.role,
-                url=endpoint.display_url,
-                head=heads[endpoint],
-                ahead_endpoint=ahead.role,
-                ahead_head=heads[ahead],
-            )
-            self.pool.failed(endpoint, EndpointFailure.BEHIND)
         first = next(endpoint for endpoint in self.pool.endpoints if endpoint in heads and endpoint not in behind)
-        return first, heads[first]
+        return first, heads[first], len(heads) >= 2
 
     def _timed_out(self, endpoint: Endpoint, time_left: float) -> ChainReadTimeoutError:
         """Drop the connection a read ran out of time on, failing `endpoint` if it had a fair share of the time."""
@@ -306,6 +505,8 @@ class SubstrateReader(Generic[C]):
         session = self._sessions.pop(endpoint, None)
         self._last_used.pop(endpoint, None)
         if session is not None:
+            with self._chain_id_lock:
+                self._verified_sessions.discard(session)
             session.abandon()
 
 

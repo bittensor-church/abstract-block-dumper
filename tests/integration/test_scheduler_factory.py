@@ -2,8 +2,10 @@ import time
 
 import bittensor
 import pytest
+from celery import Celery
 from django.test import override_settings
 
+from abstract_block_dumper._internal.services.block_dumper import BlockDumper
 from abstract_block_dumper._internal.services.scheduler import task_scheduler_factory
 
 MAIN = "wss://main.example:443"
@@ -100,11 +102,103 @@ def test_a_head_read_stops_waiting_after_the_rpc_timeout(chain):
         ("BITTENSOR_NETWORK", "fineny", "Unknown network 'fineny'"),
         ("BLOCK_DUMPER_RPC_TIMEOUT", 0, "BLOCK_DUMPER_RPC_TIMEOUT must be a positive number of seconds"),
         ("BLOCK_DUMPER_RPC_TIMEOUT", "10", "BLOCK_DUMPER_RPC_TIMEOUT must be a positive number of seconds"),
+        (
+            "BLOCK_DUMPER_MAX_ENDPOINT_LAG_BLOCKS",
+            -1,
+            "BLOCK_DUMPER_MAX_ENDPOINT_LAG_BLOCKS must be a non-negative integer or None",
+        ),
+        (
+            "BLOCK_DUMPER_MAX_ENDPOINT_LAG_BLOCKS",
+            True,
+            "BLOCK_DUMPER_MAX_ENDPOINT_LAG_BLOCKS must be a non-negative integer or None",
+        ),
+        (
+            "BLOCK_DUMPER_MAX_ENDPOINT_LAG_BLOCKS",
+            "10",
+            "BLOCK_DUMPER_MAX_ENDPOINT_LAG_BLOCKS must be a non-negative integer or None",
+        ),
+        (
+            "BLOCK_DUMPER_MAX_ENDPOINT_LAG_BLOCKS",
+            1.5,
+            "BLOCK_DUMPER_MAX_ENDPOINT_LAG_BLOCKS must be a non-negative integer or None",
+        ),
+        (
+            "BLOCK_DUMPER_HEAD_STALL_SECONDS",
+            0,
+            "BLOCK_DUMPER_HEAD_STALL_SECONDS must be a finite positive number of seconds",
+        ),
+        (
+            "BLOCK_DUMPER_HEAD_STALL_SECONDS",
+            -5,
+            "BLOCK_DUMPER_HEAD_STALL_SECONDS must be a finite positive number of seconds",
+        ),
+        (
+            "BLOCK_DUMPER_HEAD_STALL_SECONDS",
+            True,
+            "BLOCK_DUMPER_HEAD_STALL_SECONDS must be a finite positive number of seconds",
+        ),
+        (
+            "BLOCK_DUMPER_HEAD_STALL_SECONDS",
+            "36",
+            "BLOCK_DUMPER_HEAD_STALL_SECONDS must be a finite positive number of seconds",
+        ),
+        (
+            "BLOCK_DUMPER_HEAD_STALL_SECONDS",
+            float("nan"),
+            "BLOCK_DUMPER_HEAD_STALL_SECONDS must be a finite positive number of seconds",
+        ),
+        (
+            "BLOCK_DUMPER_HEAD_STALL_SECONDS",
+            float("inf"),
+            "BLOCK_DUMPER_HEAD_STALL_SECONDS must be a finite positive number of seconds",
+        ),
     ],
 )
 def test_factory_rejects_invalid_chain_settings(setting, value, message):
     with override_settings(**{setting: value}), pytest.raises(ValueError, match=message):
         task_scheduler_factory()
+
+
+@pytest.mark.django_db
+def test_factory_uses_three_times_longest_registered_dumper_block_time():
+    BlockDumper(Celery("fast_app"), block_time_seconds=10)
+    BlockDumper(Celery("slow_app"), block_time_seconds=45)
+
+    scheduler = task_scheduler_factory()
+
+    assert scheduler.bittensor_client._latest_watch is not None
+    assert scheduler.bittensor_client._finalized_watch is not None
+    assert scheduler.bittensor_client._latest_watch.stall_seconds == 135.0
+    assert scheduler.bittensor_client._finalized_watch.stall_seconds == 135.0
+
+
+@pytest.mark.parametrize("bad_block_time", [float("nan"), float("inf"), 0, -1])
+def test_block_dumper_rejects_non_finite_or_non_positive_block_time(bad_block_time):
+    with pytest.raises(ValueError, match="block_time_seconds must be a positive number"):
+        BlockDumper(Celery("bad_app"), block_time_seconds=bad_block_time)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("max_lag", "expected_head", "expected_connections"),
+    [(None, 1000, [MAIN]), (0, 1001, [MAIN, BACKUP])],
+    ids=["disabled", "zero"],
+)
+def test_factory_accepts_none_and_zero_max_endpoint_lag_blocks(chain, max_lag, expected_head, expected_connections):
+    chain.heads[MAIN] = 1000
+    chain.head = 1001
+    with override_settings(
+        BITTENSOR_NETWORK=MAIN,
+        BITTENSOR_FALLBACK_ENDPOINTS=[BACKUP],
+        BLOCK_DUMPER_MAX_ENDPOINT_LAG_BLOCKS=max_lag,
+        BLOCK_DUMPER_HEAD_STALL_SECONDS=0.05,
+    ):
+        scheduler = task_scheduler_factory()
+
+    assert scheduler.bittensor_client.get_block() == 1000
+    time.sleep(0.06)
+    assert scheduler.bittensor_client.get_block() == expected_head
+    assert chain.connections == expected_connections
 
 
 @pytest.mark.django_db

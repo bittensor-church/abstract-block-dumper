@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
@@ -52,7 +53,7 @@ class BlockDumper:
                 `RetryPolicy.give_up_after_blocks` into a deadline in time.
 
         """
-        if not is_positive_number(block_time_seconds):
+        if not is_positive_number(block_time_seconds) or not math.isfinite(block_time_seconds):
             msg = "block_time_seconds must be a positive number"
             raise ValueError(msg)
         self.celery_app = celery_app

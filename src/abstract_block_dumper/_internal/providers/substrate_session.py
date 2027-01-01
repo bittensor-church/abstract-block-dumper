@@ -70,6 +70,13 @@ class SubstrateSession(Generic[C]):
         """Whether reads may still run: not abandoned, and its loop thread alive in this process."""
         return not self._abandoned and self._thread.is_alive()
 
+    def start(self, read: Callable[[C], Awaitable[T]]) -> concurrent.futures.Future[T]:
+        """Schedule `read` against the client on the session's loop and return its future."""
+        if not self.usable:
+            msg = "This substrate session was abandoned; reads need a new session"
+            raise RuntimeError(msg)
+        return asyncio.run_coroutine_threadsafe(self._attempt(read), self._loop)
+
     def run(self, read: Callable[[C], Awaitable[T]], timeout: float) -> T:
         """
         Run `read` against the client, within `timeout` seconds that include connecting it on first use.
@@ -77,10 +84,7 @@ class SubstrateSession(Generic[C]):
         Raises `DeadlineExceededError` when `read` has not finished in time, and whatever `read`
         or the connection raised when it failed.
         """
-        if not self.usable:
-            msg = "This substrate session was abandoned; reads need a new session"
-            raise RuntimeError(msg)
-        future = asyncio.run_coroutine_threadsafe(self._attempt(read), self._loop)
+        future = self.start(read)
         try:
             done, _ = concurrent.futures.wait((future,), timeout=timeout)
             if not done:

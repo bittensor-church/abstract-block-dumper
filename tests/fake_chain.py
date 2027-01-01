@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import bittensor
@@ -29,12 +30,16 @@ class FakeChain:
 
     head: int = 1000
     finalized_head: int = 998
+    genesis_hash: str = "0x0"
+    genesis_hashes: dict[str, str] = field(default_factory=dict)
     unreachable: set[str] = field(default_factory=set)
     refusing: dict[str, str | None] = field(default_factory=dict)
     silent: set[str] = field(default_factory=set)
     rejecting_reconnects: set[str] = field(default_factory=set)
     erring: set[str] = field(default_factory=set)
     heads: dict[str, int] = field(default_factory=dict)
+    finalized_heads: dict[str, int] = field(default_factory=dict)
+    on_read: Callable[[str], None] | None = None
     connections: list[str] = field(default_factory=list)
     reads: list[str] = field(default_factory=list)
     closed: list[str] = field(default_factory=list)
@@ -69,7 +74,12 @@ class FakeChainClient:
 
     async def finalized_block(self) -> int:
         await self._serve_read()
-        return self._head - (self.chain.head - self.chain.finalized_head)
+        if self.url in self.chain.finalized_heads:
+            return self.chain.finalized_heads[self.url]
+        return max(0, self._head - (self.chain.head - self.chain.finalized_head))
+
+    async def genesis_hash(self) -> str:
+        return self.chain.genesis_hashes.get(self.url, self.chain.genesis_hash)
 
     async def block_hash(self, number: int) -> str:
         """The hash of block `number`, raising the SDK's error for a block past this endpoint's head."""
@@ -89,6 +99,8 @@ class FakeChainClient:
             raise _rejected_reconnect_error()
         if self.url in self.chain.erring:
             raise _error_answer({"code": -32603, "message": "Internal error"})
+        if self.chain.on_read is not None:
+            self.chain.on_read(self.url)
         self.chain.reads.append(self.url)
 
 

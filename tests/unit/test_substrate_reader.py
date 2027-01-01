@@ -1,10 +1,13 @@
+import concurrent.futures
 import time
 
 import bittensor
 import pytest
+import structlog
 
 from abstract_block_dumper.v1.endpoints import (
     BlockNotOnEndpointError,
+    EndpointFailure,
     EndpointFaultError,
     EndpointPool,
     HeadWatch,
@@ -44,19 +47,31 @@ def _reader(
     chain: FakeChain, clock: Clock, urls: list[str], *, timeout: float = 0.3
 ) -> SubstrateReader[FakeChainClient]:
     pool = EndpointPool("chain", urls, monotonic=clock)
-    return SubstrateReader(pool, timeout=timeout, client_factory=chain.client, monotonic=clock, sleep=clock.sleep)
+    return SubstrateReader(
+        pool,
+        timeout=timeout,
+        client_factory=chain.client,
+        monotonic=clock,
+        sleep=clock.sleep,
+        chain_identity=lambda client: client.genesis_hash(),
+    )
 
 
 async def _head(client: FakeChainClient) -> int:
     return await client.block()
 
 
+async def _finalized_head(client: FakeChainClient) -> int:
+    return await client.finalized_block()
+
+
 async def _block_995(client: FakeChainClient) -> str:
     return await client.block_hash(995)
 
 
-def _roles(reader: SubstrateReader[FakeChainClient]) -> list[str]:
-    return [endpoint.role for endpoint in reader.pool.attempt_order()]
+def _roles(reader: SubstrateReader[FakeChainClient], watch: HeadWatch | None = None) -> list[str]:
+    extra = watch.cooldowns() if watch is not None else None
+    return [endpoint.role for endpoint in reader.pool.attempt_order(extra_cooldowns=extra)]
 
 
 def _wait_for_closes(chain: FakeChain, count: int) -> list[str]:
@@ -306,10 +321,9 @@ def test_a_head_read_asks_only_the_endpoint_that_answers_while_its_head_rises(ch
         chain.head = 1000 + second // 12
         heads.append(reader.read_head(_head, watch))
 
-    assert heads[0] == 1000
-    assert heads[-1] == 1049
+    assert heads == [1000 + second // 12 for second in range(0, 600, 5)]
     assert chain.connections == [MAIN]
-    assert set(chain.reads) == {MAIN}
+    assert chain.reads == [MAIN] * 120
 
 
 def test_a_backup_that_answers_a_higher_head_takes_no_reads_from_an_endpoint_whose_head_rises(chain, clock):
@@ -317,13 +331,16 @@ def test_a_backup_that_answers_a_higher_head_takes_no_reads_from_an_endpoint_who
     reader = _reader(chain, clock, [MAIN, BACKUP])
     watch = HeadWatch()
 
+    heads = []
     for second in range(0, 600, 5):
         clock.now = float(second)
         chain.head = 1000 + second // 12
-        reader.read_head(_head, watch)
+        heads.append(reader.read_head(_head, watch))
 
+    assert heads == [1000 + second // 12 for second in range(0, 600, 5)]
     assert chain.connections == [MAIN]
-    assert _roles(reader) == ["main", "backup-1"]
+    assert chain.reads == [MAIN] * 120
+    assert _roles(reader, watch) == ["main", "backup-1"]
 
 
 def test_an_endpoint_whose_head_stands_still_is_skipped_once_a_backup_is_ahead(chain, clock):
@@ -332,45 +349,63 @@ def test_an_endpoint_whose_head_stands_still_is_skipped_once_a_backup_is_ahead(c
     watch = HeadWatch()
     reader.read_head(_head, watch)
 
-    chain.head = 1003
+    chain.head = 1011
     clock.now = 35.9
     assert reader.read_head(_head, watch) == 1000
     assert chain.reads == [MAIN, MAIN]
     clock.now = 36.0
-    assert reader.read_head(_head, watch) == 1003
+    assert reader.read_head(_head, watch) == 1011
 
     assert chain.reads == [MAIN, MAIN, MAIN, BACKUP]
-    assert _roles(reader) == ["backup-1", "main"]
+    assert _roles(reader, watch) == ["backup-1", "main"]
     clock.now = 41.0
-    assert reader.read_head(_head, watch) == 1003
-    assert chain.reads[-1] == BACKUP
+    assert reader.read_head(_head, watch) == 1011
+    assert chain.reads == [MAIN, MAIN, MAIN, BACKUP, BACKUP]
 
 
-def test_an_endpoint_two_blocks_below_a_backup_is_not_behind(chain, clock):
+def test_an_endpoint_ten_blocks_below_a_backup_is_not_behind_by_default(chain, clock):
     chain.heads[MAIN] = 1000
     reader = _reader(chain, clock, [MAIN, BACKUP])
     watch = HeadWatch()
     reader.read_head(_head, watch)
 
-    chain.head = 1002
+    chain.head = 1010
     clock.now = 36.0
     assert reader.read_head(_head, watch) == 1000
 
     assert chain.reads == [MAIN, MAIN, BACKUP]
-    assert _roles(reader) == ["main", "backup-1"]
+    assert _roles(reader, watch) == ["main", "backup-1"]
+
+
+def test_a_custom_two_block_lag_threshold_skips_at_three_blocks_behind(chain, clock):
+    chain.heads[MAIN] = 1000
+    reader = _reader(chain, clock, [MAIN, BACKUP])
+    watch = HeadWatch(max_lag_blocks=2)
+    reader.read_head(_head, watch)
+
+    chain.head = 1002
+    clock.now = 36.0
+    assert reader.read_head(_head, watch) == 1000
+    assert _roles(reader, watch) == ["main", "backup-1"]
+
+    chain.head = 1003
+    clock.now = 66.0
+    assert reader.read_head(_head, watch) == 1003
+    assert _roles(reader, watch) == ["backup-1", "main"]
+    assert chain.reads == [MAIN, MAIN, BACKUP, MAIN, BACKUP]
 
 
 def test_a_chain_that_has_stopped_skips_no_endpoint_and_compares_every_thirty_seconds(chain, clock):
     reader = _reader(chain, clock, [MAIN, BACKUP])
     watch = HeadWatch()
 
-    heads = set()
+    heads = []
     for second in range(0, 300, 5):
         clock.now = float(second)
-        heads.add(reader.read_head(_head, watch))
+        heads.append(reader.read_head(_head, watch))
 
-    assert heads == {1000}
-    assert _roles(reader) == ["main", "backup-1"]
+    assert heads == [1000] * 60
+    assert _roles(reader, watch) == ["main", "backup-1"]
     assert chain.reads.count(MAIN) == 60
     # The head stands still from 0 s, so comparisons run at 40 s, 70 s, ... 280 s.
     assert chain.reads.count(BACKUP) == 9
@@ -378,11 +413,11 @@ def test_a_chain_that_has_stopped_skips_no_endpoint_and_compares_every_thirty_se
 
 def test_a_stopped_chain_that_starts_again_on_a_backup_first_moves_the_reads_there(chain, clock):
     reader = _reader(chain, clock, [MAIN, BACKUP])
-    watch = HeadWatch()
+    watch = HeadWatch(max_lag_blocks=2)
     for second in range(0, 3600, 5):
         clock.now = float(second)
         reader.read_head(_head, watch)
-    assert _roles(reader) == ["main", "backup-1"]
+    assert _roles(reader, watch) == ["main", "backup-1"]
 
     chain.heads[MAIN] = 1000
     heads = []
@@ -394,7 +429,7 @@ def test_a_stopped_chain_that_starts_again_on_a_backup_first_moves_the_reads_the
     # The backup is three blocks ahead from 3636 s; the next comparison is due at 3640 s.
     assert heads[:8] == [1000] * 8
     assert heads[8:] == [1000 + (second - 3600) // 12 for second in range(3640, 3720, 5)]
-    assert _roles(reader) == ["backup-1", "main"]
+    assert _roles(reader, watch) == ["backup-1", "main"]
 
 
 def test_an_endpoint_that_comes_back_from_a_failure_behind_is_skipped_again(chain, clock):
@@ -415,9 +450,9 @@ def test_an_endpoint_that_comes_back_from_a_failure_behind_is_skipped_again(chai
     assert chain.reads == [BACKUP, BACKUP, MAIN, BACKUP]
     # A failure and then a head behind are two failures in a row: the second cooldown is 2 minutes.
     clock.now = 179.9
-    assert _roles(reader) == ["backup-1", "main"]
+    assert _roles(reader, watch) == ["backup-1", "main"]
     clock.now = 180.0
-    assert _roles(reader) == ["main", "backup-1"]
+    assert _roles(reader, watch) == ["main", "backup-1"]
 
 
 def test_an_endpoint_that_comes_back_behind_is_skipped_even_while_its_head_rises(chain, clock):
@@ -428,15 +463,19 @@ def test_an_endpoint_that_comes_back_behind_is_skipped_even_while_its_head_rises
     chain.unreachable.clear()
 
     returned = []
+    asked_main_at = []
     for second in range(5, 1200, 5):
         clock.now = float(second)
         chain.head = 1000 + second // 12
         chain.heads[MAIN] = 900 + second // 12
+        reads = len(chain.reads)
         returned.append(reader.read_head(_head, watch))
+        if MAIN in chain.reads[reads:]:
+            asked_main_at.append(second)
 
     assert returned == [1000 + second // 12 for second in range(5, 1200, 5)]
     # The main endpoint was asked at the end of each cooldown: 1, 2, 4 and 8 minutes.
-    assert chain.reads.count(MAIN) == 4
+    assert asked_main_at == [60, 180, 420, 900]
 
 
 def test_an_endpoint_that_caught_up_serves_reads_again_after_its_cooldown(chain, clock):
@@ -444,19 +483,19 @@ def test_an_endpoint_that_caught_up_serves_reads_again_after_its_cooldown(chain,
     reader = _reader(chain, clock, [MAIN, BACKUP])
     watch = HeadWatch()
     reader.read_head(_head, watch)
-    chain.head = 1003
+    chain.head = 1011
     clock.now = 36.0
-    reader.read_head(_head, watch)
+    assert reader.read_head(_head, watch) == 1011
     del chain.heads[MAIN]
 
-    chain.head = 1007
+    chain.head = 1015
     clock.now = 95.0
-    reader.read_head(_head, watch)
+    assert reader.read_head(_head, watch) == 1015
     clock.now = 96.0
-    assert reader.read_head(_head, watch) == 1007
+    assert reader.read_head(_head, watch) == 1015
 
-    assert chain.reads[-2:] == [BACKUP, MAIN]
-    assert _roles(reader) == ["main", "backup-1"]
+    assert chain.reads == [MAIN, MAIN, BACKUP, BACKUP, MAIN]
+    assert _roles(reader, watch) == ["main", "backup-1"]
 
 
 def test_an_endpoint_that_stays_behind_is_asked_at_the_end_of_each_doubled_cooldown(chain, clock):
@@ -473,9 +512,9 @@ def test_an_endpoint_that_stays_behind_is_asked_at_the_end_of_each_doubled_coold
         if MAIN in chain.reads[reads:]:
             asked_main_at.append(second)
 
-    # Skipped at 36 s, when the backup is three blocks ahead; then cooldowns of 1, 2, 4, 8, 10 and 10 minutes.
-    assert asked_main_at[:10] == list(range(0, 40, 4))
-    assert asked_main_at[10:] == [96, 216, 456, 936, 1536, 2136]
+    # Skipped at 132 s, when the backup is 11 blocks ahead; then cooldowns of 1, 2, 4, 8, 10 and 10 minutes.
+    assert asked_main_at[:34] == list(range(0, 136, 4))
+    assert asked_main_at[34:] == [192, 312, 552, 1032, 1632, 2232]
 
 
 def test_backups_that_are_behind_too_are_skipped_with_the_main_endpoint(chain, clock):
@@ -488,23 +527,26 @@ def test_backups_that_are_behind_too_are_skipped_with_the_main_endpoint(chain, c
     clock.now = 36.0
     assert reader.read_head(_head, watch) == 1100
 
-    assert chain.reads == [MAIN, MAIN, BACKUP, SECOND_BACKUP]
-    assert _roles(reader) == ["backup-2", "main", "backup-1"]
+    # Concurrent comparison reads both backups; order between them depends on thread scheduling.
+    assert chain.reads[:2] == [MAIN, MAIN]
+    assert set(chain.reads[2:]) == {BACKUP, SECOND_BACKUP}
+    assert len(chain.reads[2:]) == 2
+    assert _roles(reader, watch) == ["backup-2", "main", "backup-1"]
 
 
 def test_a_head_read_returns_the_head_of_the_first_endpoint_that_is_not_behind(chain, clock):
     chain.heads.update({MAIN: 1000, BACKUP: 1009})
     reader = _reader(chain, clock, [MAIN, BACKUP, SECOND_BACKUP])
-    watch = HeadWatch()
+    watch = HeadWatch(max_lag_blocks=2)
     reader.read_head(_head, watch)
 
     chain.head = 1010
     clock.now = 36.0
     assert reader.read_head(_head, watch) == 1009
 
-    assert _roles(reader) == ["backup-1", "backup-2", "main"]
+    assert _roles(reader, watch) == ["backup-1", "backup-2", "main"]
     clock.now = 37.0
-    reader.read_head(_head, watch)
+    assert reader.read_head(_head, watch) == 1009
     assert chain.reads[-1] == BACKUP
 
 
@@ -518,8 +560,10 @@ def test_a_backup_that_fails_the_comparison_fails_alone(chain, clock):
     clock.now = 36.0
     assert reader.read_head(_head, watch) == 1000
 
-    assert chain.connections == [MAIN, BACKUP, SECOND_BACKUP]
-    assert _roles(reader) == ["main", "backup-2", "backup-1"]
+    assert chain.connections[0] == MAIN
+    assert set(chain.connections[1:]) == {BACKUP, SECOND_BACKUP}
+    assert len(chain.connections[1:]) == 2
+    assert _roles(reader, watch) == ["main", "backup-2", "backup-1"]
 
 
 def test_a_silent_backup_holds_a_comparison_only_until_the_deadline(chain, clock):
@@ -535,10 +579,369 @@ def test_a_silent_backup_holds_a_comparison_only_until_the_deadline(chain, clock
     elapsed = time.monotonic() - started
 
     assert 0.25 < elapsed < 2
-    assert _roles(reader) == ["main", "backup-1"]
+    assert _roles(reader, watch) == ["main", "backup-1"]
     clock.now = 37.0
     assert reader.read_head(_head, watch) == 1000
     assert chain.connections == [MAIN, BACKUP]
+
+
+def test_a_silent_backup_does_not_starve_a_healthy_backup_during_concurrent_comparison(chain, clock):
+    chain.heads[MAIN] = 1000
+    chain.silent.add(BACKUP)
+    reader = _reader(chain, clock, [MAIN, BACKUP, SECOND_BACKUP], timeout=0.3)
+    watch = HeadWatch()
+    reader.read_head(_head, watch)
+
+    chain.head = 1050
+    clock.now = 36.0
+    started = time.monotonic()
+    assert reader.read_head(_head, watch) == 1050
+    elapsed = time.monotonic() - started
+
+    assert 0.25 < elapsed < 2
+    assert reader.pool.consecutive_failures(reader.pool.endpoints[1]) == 1
+    assert _roles(reader, watch) == ["backup-2", "main", "backup-1"]
+    assert chain.reads == [MAIN, MAIN, SECOND_BACKUP]
+
+
+def test_a_refusal_delayed_unconnected_backup_is_skipped_during_comparison_without_sleeping(chain, clock):
+    chain.heads[MAIN] = 1000
+    pool = EndpointPool("chain", [MAIN, BACKUP, SECOND_BACKUP], first_cooldown=0.5, max_cooldown=1.0, monotonic=clock)
+    reader = SubstrateReader(pool, timeout=0.3, client_factory=chain.client, monotonic=clock, sleep=clock.sleep)
+    watch = HeadWatch(stall_seconds=1.0, first_cooldown=0.5, max_cooldown=1.0)
+    reader.read_head(_head, watch)
+
+    # Refusal with retry_after="5" and max_cooldown=1.0 caps cooldown_until at 1.0 while connect_not_before is 5.0.
+    backup = pool.endpoints[1]
+    pool.failed(backup, EndpointFailure.REFUSED, retry_after="5")
+
+    chain.head = 1050
+    clock.now = 1.5
+    assert [endpoint.role for endpoint in pool.ready_endpoints()] == ["main", "backup-1", "backup-2"]
+    assert pool.connect_delay(backup) == 3.5
+
+    assert reader.read_head(_head, watch) == 1050
+    assert clock.sleeps == []
+    assert BACKUP not in chain.connections
+    assert chain.reads == [MAIN, MAIN, SECOND_BACKUP]
+
+
+def test_anti_time_skew_rereads_primary_when_clock_advanced_during_comparison(chain, clock):
+    chain.heads[MAIN] = 1000
+
+    def on_read(url: str) -> None:
+        if url == BACKUP:
+            # While backup answers, time advances and main catches up with the chain tip.
+            clock.now += 0.1
+            chain.heads[MAIN] = 1015
+
+    chain.on_read = on_read
+    reader = _reader(chain, clock, [MAIN, BACKUP], timeout=0.3)
+    watch = HeadWatch()
+    reader.read_head(_head, watch)
+
+    chain.head = 1015
+    clock.now = 36.0
+    assert reader.read_head(_head, watch) == 1015
+
+    assert watch.lag_state(reader.pool.endpoints[0]) == (0, float("-inf"))
+    assert watch.lag_state(reader.pool.endpoints[1]) == (0, float("-inf"))
+    assert _roles(reader, watch) == ["main", "backup-1"]
+    assert chain.reads == [MAIN, MAIN, BACKUP, MAIN]
+
+
+def test_reverse_time_skew_during_primary_reread_does_not_mark_healthy_backup_behind(chain, clock):
+    chain.heads[MAIN] = 1000
+
+    def on_read(url: str) -> None:
+        if url == BACKUP:
+            clock.now += 0.1
+            chain.heads[MAIN] = 1030
+
+    chain.on_read = on_read
+    reader = _reader(chain, clock, [MAIN, BACKUP], timeout=0.3)
+    watch = HeadWatch()
+    reader.read_head(_head, watch)
+
+    chain.head = 1015
+    clock.now = 36.0
+    assert reader.read_head(_head, watch) == 1030
+
+    main, backup = reader.pool.endpoints
+    assert watch.lag_state(main) == (0, float("-inf"))
+    assert watch.lag_state(backup) == (0, float("-inf"))
+    assert _roles(reader, watch) == ["main", "backup-1"]
+    assert chain.reads == [MAIN, MAIN, BACKUP, MAIN]
+
+
+def test_failed_primary_reread_records_backup_success_and_logs_switch(chain, clock):
+    chain.heads[MAIN] = 1000
+
+    def on_read(url: str) -> None:
+        if url == BACKUP:
+            clock.now += 0.1
+            chain.rejecting_reconnects.add(MAIN)
+
+    chain.on_read = on_read
+    reader = _reader(chain, clock, [MAIN, BACKUP], timeout=0.3)
+    watch = HeadWatch()
+    reader.read_head(_head, watch)
+
+    chain.head = 1050
+    clock.now = 36.0
+    with structlog.testing.capture_logs() as logs:
+        assert reader.read_head(_head, watch) == 1050
+
+    assert reader.pool.consecutive_failures(reader.pool.endpoints[0]) == 1
+    assert reader.pool.consecutive_failures(reader.pool.endpoints[1]) == 0
+    assert _roles(reader, watch) == ["backup-1", "main"]
+    assert any(
+        entry.get("event") == "Chain reads moved to another endpoint" and entry.get("endpoint") == "backup-1"
+        for entry in logs
+    )
+
+
+def test_failed_comparison_preserves_primary_failure_streak(chain, clock):
+    chain.unreachable.add(MAIN)
+    reader = _reader(chain, clock, [MAIN, BACKUP])
+    watch = HeadWatch()
+    # First read fails MAIN (streak=1) and serves from BACKUP.
+    assert reader.read_head(_head, watch) == 1000
+    main, _ = reader.pool.endpoints
+    assert reader.pool.consecutive_failures(main) == 1
+
+    # MAIN recovers behind the returned head while the already-open BACKUP session rejects reads.
+    chain.unreachable.clear()
+    chain.rejecting_reconnects.add(BACKUP)
+    chain.heads[MAIN] = 980
+    clock.now = 60.0
+    assert reader.read_head(_head, watch) == 980
+    # Because no other endpoint answered, `pool.succeeded(main)` was NOT called.
+    assert reader.pool.consecutive_failures(main) == 1
+
+
+def test_lagging_main_during_active_compare_interval_keeps_failure_streak(chain, clock):
+    chain.heads[MAIN] = 1000
+    pool = EndpointPool("chain", [MAIN, BACKUP], first_cooldown=10.0, monotonic=clock)
+    reader = SubstrateReader(
+        pool,
+        timeout=0.3,
+        client_factory=chain.client,
+        monotonic=clock,
+        sleep=clock.sleep,
+        chain_identity=lambda client: client.genesis_hash(),
+    )
+    watch = HeadWatch(first_cooldown=10.0, compare_interval=30.0)
+    main, _ = pool.endpoints
+
+    assert reader.read_head(_head, watch) == 1000
+    chain.head = 1050
+    clock.now = 36.0
+    assert reader.read_head(_head, watch) == 1050
+    assert watch.lag_state(main) == (1, 46.0)
+
+    # Simulate a transport failure whose cooldown ends while compare_interval (until 66 s) is still active.
+    clock.now = 46.0
+    pool.failed(main, EndpointFailure.CONNECTION)
+    assert pool.consecutive_failures(main) == 1
+
+    clock.now = 56.0
+    assert reader.read_head(_head, watch) == 1000
+    assert pool.consecutive_failures(main) == 1
+
+
+def test_independent_watches_and_non_head_read_share_one_reader(chain, clock):
+    chain.head = 1000
+    chain.finalized_head = 998
+    chain.finalized_heads[MAIN] = 998
+
+    reader = _reader(chain, clock, [MAIN, BACKUP], timeout=0.3)
+    latest_watch = HeadWatch()
+    finalized_watch = HeadWatch()
+    main, _ = reader.pool.endpoints
+
+    assert reader.read_head(_head, latest_watch) == 1000
+    assert reader.read_head(_finalized_head, finalized_watch) == 998
+
+    clock.now = 36.0
+    chain.head = 1020
+    chain.finalized_head = 1018
+    # Finalized detects main lagging and skips main on finalized_watch only.
+    assert reader.read_head(_finalized_head, finalized_watch) == 1018
+    assert finalized_watch.lag_state(main) == (1, 96.0)
+    assert latest_watch.lag_state(main) == (0, float("-inf"))
+
+    # Latest and non-head read() still use main and do NOT clear finalized_watch's lag cooldown.
+    assert reader.read_head(_head, latest_watch) == 1020
+    assert reader.read(_block_995) == "0x3e3"
+    assert finalized_watch.lag_state(main) == (1, 96.0)
+    assert _roles(reader, finalized_watch) == ["backup-1", "main"]
+    assert _roles(reader, latest_watch) == ["main", "backup-1"]
+
+
+def test_wrong_genesis_hash_backup_is_rejected_when_main_is_healthy(chain, clock):
+    chain.genesis_hash = "0xaaa"
+    chain.genesis_hashes[BACKUP] = "0xbbb"
+    chain.heads[MAIN] = 1000
+    chain.head = 5000
+    reader = _reader(chain, clock, [MAIN, BACKUP])
+    watch = HeadWatch()
+
+    assert reader.read_head(_head, watch) == 1000
+    clock.now = 36.0
+    with structlog.testing.capture_logs() as logs:
+        assert reader.read_head(_head, watch) == 1000
+
+    assert watch.lag_state(reader.pool.endpoints[0]) == (0, float("-inf"))
+    assert reader.pool.consecutive_failures(reader.pool.endpoints[1]) == 1
+    assert _roles(reader, watch) == ["main", "backup-1"]
+    assert any(entry.get("failure") == "error_answer" and entry.get("endpoint") == "backup-1" for entry in logs)
+
+
+def test_wrong_genesis_hash_backup_is_replaced_once_main_connects(chain, clock):
+    chain.genesis_hash = "0xaaa"
+    chain.genesis_hashes[BACKUP] = "0xbbb"
+    chain.unreachable.add(MAIN)
+    reader = _reader(chain, clock, [MAIN, BACKUP])
+
+    # Startup with main down: backup sets provisional chain id.
+    assert reader.read(_head) == 1000
+
+    # Main recovers and replaces the expected chain id with 0xaaa.
+    chain.unreachable.clear()
+    clock.now = 60.0
+    assert reader.read(_head) == 1000
+
+    # Main fails its open session: now backup's session must re-verify and fails with EndpointFaultError.
+    chain.rejecting_reconnects.add(MAIN)
+    clock.now = 61.0
+    with (
+        structlog.testing.capture_logs() as logs,
+        pytest.raises(EndpointFaultError, match="serves chain '0xbbb', expected '0xaaa'"),
+    ):
+        reader.read(_head)
+    assert reader.pool.consecutive_failures(reader.pool.endpoints[1]) == 1
+    assert any(entry.get("failure") == "error_answer" and entry.get("endpoint") == "backup-1" for entry in logs)
+
+
+def test_provisional_wrong_chain_backup_evicted_when_main_connects_during_comparison(chain, clock):
+    chain.genesis_hash = "0xaaa"
+    chain.genesis_hashes[BACKUP] = "0xbbb"
+    chain.heads[MAIN] = 1000
+    chain.heads[BACKUP] = 5000
+    chain.unreachable.add(MAIN)
+    reader = _reader(chain, clock, [MAIN, BACKUP])
+    watch = HeadWatch()
+
+    # Startup at t=0: main fails (cooldown until 60 s); wrong-chain backup sets provisional 0xbbb and head 5000.
+    assert reader.read_head(_head, watch) == 5000
+
+    # At t=59.9, backup answers the stalled read; while it answers, clock crosses 60.0 so main becomes ready
+    # for the concurrent comparison in the same read_head call.
+    def on_read(url: str) -> None:
+        if url == BACKUP and clock.now == 59.9:
+            chain.unreachable.clear()
+            clock.now = 60.0
+
+    chain.on_read = on_read
+    clock.now = 59.9
+    assert reader.read_head(_head, watch) == 1000
+
+    main, _ = reader.pool.endpoints
+    assert watch.lag_state(main) == (0, float("-inf"))
+    assert _roles(reader, watch) == ["main", "backup-1"]
+    # Watch was reset instead of staying trapped at backup's 5000 head.
+    chain.on_read = None
+    reads_before = len(chain.reads)
+    clock.now = 61.0
+    chain.heads[MAIN] = 1001
+    assert reader.read_head(_head, watch) == 1001
+    assert chain.reads[reads_before:] == [MAIN]
+
+
+def test_main_recovering_with_real_genesis_hash_via_read_head_resets_watch(chain, clock):
+    chain.genesis_hash = "0xaaa"
+    chain.genesis_hashes[BACKUP] = "0xbbb"
+    chain.heads[MAIN] = 1000
+    chain.heads[BACKUP] = 5000
+    chain.unreachable.add(MAIN)
+    reader = _reader(chain, clock, [MAIN, BACKUP])
+    watch = HeadWatch()
+
+    assert reader.read_head(_head, watch) == 5000
+    chain.unreachable.clear()
+    clock.now = 60.0
+    assert reader.read_head(_head, watch) == 1000
+
+    clock.now = 61.0
+    reads_before = len(chain.reads)
+    chain.heads[MAIN] = 1001
+    assert reader.read_head(_head, watch) == 1001
+    assert chain.reads[reads_before:] == [MAIN]
+    assert watch.lag_state(reader.pool.endpoints[0]) == (0, float("-inf"))
+
+
+def test_keyboard_interrupt_during_comparison_cancels_and_drops_in_flight_sessions(chain, clock, monkeypatch):
+    chain.heads[MAIN] = 1000
+    chain.silent.add(BACKUP)
+    reader = _reader(chain, clock, [MAIN, BACKUP], timeout=5.0)
+    watch = HeadWatch()
+    reader.read_head(_head, watch)
+
+    real_wait = concurrent.futures.wait
+    calls = 0
+
+    def interrupt_wait(fs, timeout=None):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise KeyboardInterrupt
+        return real_wait(fs, timeout=timeout)
+
+    monkeypatch.setattr(concurrent.futures, "wait", interrupt_wait)
+    clock.now = 36.0
+    with pytest.raises(KeyboardInterrupt):
+        reader.read_head(_head, watch)
+
+    assert calls == 2
+    assert _wait_for_closes(chain, 1) == [BACKUP]
+    assert reader.pool.consecutive_failures(reader.pool.endpoints[1]) == 0
+
+
+def test_reorg_healing_only_lowers_high_water_mark_when_comparison_is_complete(chain, clock):
+    # Incomplete comparison (backup-2 unreachable) keeps the old 2000 high-water mark.
+    chain.head = 2000
+    chain.unreachable.add(SECOND_BACKUP)
+    incomplete_reader = _reader(chain, clock, [MAIN, BACKUP, SECOND_BACKUP])
+    incomplete_watch = HeadWatch()
+    assert incomplete_reader.read_head(_head, incomplete_watch) == 2000
+
+    chain.head = 500
+    clock.now = 36.0
+    assert incomplete_reader.read_head(_head, incomplete_watch) == 500
+    clock.now = 66.0
+    chain.head = 501
+    reads_before = len(chain.reads)
+    assert incomplete_reader.read_head(_head, incomplete_watch) == 501
+    # Still lagging against 2000, so backup is queried again.
+    assert BACKUP in chain.reads[reads_before:]
+
+    # Complete comparison (all endpoints answer) lowers the high-water mark to 500.
+    chain.reads.clear()
+    chain.head = 2000
+    complete_reader = _reader(chain, clock, [MAIN, BACKUP])
+    complete_watch = HeadWatch()
+    assert complete_reader.read_head(_head, complete_watch) == 2000
+
+    chain.head = 500
+    clock.now = 102.0
+    assert complete_reader.read_head(_head, complete_watch) == 500
+    clock.now = 132.0
+    chain.head = 501
+    reads_before = len(chain.reads)
+    assert complete_reader.read_head(_head, complete_watch) == 501
+    # High-water mark dropped to 500, so main serves 501 directly without comparing.
+    assert chain.reads[reads_before:] == [MAIN]
 
 
 def test_a_slow_endpoint_that_is_behind_leaves_the_comparison_its_own_time(chain, clock):
@@ -557,7 +960,7 @@ def test_a_slow_endpoint_that_is_behind_leaves_the_comparison_its_own_time(chain
     clock.now = 36.0
     assert reader.read_head(head, watch) == 1100
 
-    assert _roles(reader) == ["backup-1", "main"]
+    assert _roles(reader, watch) == ["backup-1", "main"]
 
 
 def test_a_head_that_stands_still_on_the_only_endpoint_is_returned(chain, clock):

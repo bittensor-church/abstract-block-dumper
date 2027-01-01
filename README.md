@@ -150,34 +150,53 @@ the main endpoint alone; the SDK's own public endpoints are never added.
   other error the endpoint answered with fails no endpoint.
 - **An endpoint that is behind.** A node that has stopped taking in blocks, or is catching up
   with the chain, still answers a head read, with an old head. So when the head an endpoint
-  answers has not risen for 36 seconds, or is more than 2 blocks below a head the scheduler
-  already read, the same read asks the other endpoints out of cooldown for theirs, at most every
-  30 seconds and within `BLOCK_DUMPER_RPC_TIMEOUT` of its own. An endpoint more than 2 blocks below the highest answer fails as `behind` and is
-  skipped for a cooldown, and the read returns the head of the first endpoint that is left. An
-  endpoint whose head keeps rising is never compared, so no backup can take reads from it by
-  answering a higher head. On a chain that has stopped, every endpoint answers the same head
-  and none is skipped. The latest and the finalized head are compared on their own.
+  answers has not risen for `BLOCK_DUMPER_HEAD_STALL_SECONDS` (default 36 seconds, or
+  `3 * the longest block_time_seconds` when `BlockDumper` instances are registered), or is more
+  than `BLOCK_DUMPER_MAX_ENDPOINT_LAG_BLOCKS` (default 10) blocks below a head the scheduler already
+  read or started from, the same read asks the other eligible endpoints out of cooldown
+  concurrently, at most every 30 seconds and within `BLOCK_DUMPER_RPC_TIMEOUT` of its own. If
+  time moved during the comparison and the first endpoint now trails the highest answer by more
+  than that margin, it is re-read once before being blamed, so a head read can block for up to
+  `3 * BLOCK_DUMPER_RPC_TIMEOUT` (plus up to 20 seconds of refusal wait on the primary read). An
+  endpoint still more than the allowed lag behind the highest answer is counted as `behind`, gets
+  a lag cooldown for that head only, and the read returns the head of the first endpoint that is
+  left. An endpoint whose head keeps rising is never compared, so no backup can take reads from it
+  by answering a higher head. On a chain that has stopped, every endpoint answers the same head
+  and none is skipped. The latest and the finalized head keep separate lag state and are compared
+  on their own. Each connection also verifies its chain genesis hash on first use (provisionally
+  from the first backup if `main` is down at startup, then superseded when `main` connects;
+  passing `chain_identity=None` skips verification), so a backup serving another chain fails as
+  `error_answer`.
 - **Cooldown.** 1 minute after the first failure, doubled with each further failure in a row
   up to 10 minutes, and at least the `Retry-After` of a refusal. A read the endpoint finishes
-  ends its cooldown.
+  ends its cooldown. Lag cooldowns use the same backoff on the head's `HeadWatch`, starting
+  after any consecutive transport failures on that endpoint and clearing when it answers a
+  comparison or non-suspect read without lagging.
 - **Returning.** Each read goes to the first endpoint out of cooldown, so reads return to the
   main endpoint once its cooldown is over. A backup's connection stays open for 5 minutes after
   its last read, ready if the return fails.
 - **Every endpoint failing.** The next read starts with the endpoint whose cooldown ends first.
   A new connection to an endpoint that refused this source waits for its `Retry-After`, up to
   20 seconds. The scheduler logs the failed poll and polls again after `BLOCK_DUMPER_POLL_INTERVAL`.
+- **Scheduler and worker topology.** If workers read only `BITTENSOR_NETWORK` while the
+  scheduler follows a backup endpoint that is ahead, workers can miss blocks the primary does
+  not have yet. In that setup, either set `BLOCK_DUMPER_MAX_ENDPOINT_LAG_BLOCKS = None` or have
+  workers read through `abstract_block_dumper.v1.endpoints.SubstrateReader.read` with the same
+  endpoint list.
 
-Each switch to another endpoint is logged once, as `Chain reads moved to another endpoint`, and
-each endpoint found behind as `Chain endpoint is behind another endpoint of its pool`, with both heads.
-Logs and metrics name an endpoint by its role, `main` or `backup-N`, and log its URL without
-credentials, path or query.
+Each switch to another endpoint is logged once per stream, as `Chain reads moved to another endpoint`,
+and each endpoint found behind as `Chain endpoint is behind another endpoint of its pool`, with
+both heads, `failures_in_a_row` and `cooldown_seconds`. Logs and metrics name an endpoint by its
+role, `main` or `backup-N`, and log its URL without credentials, path or query.
 
 The same pool is public in `abstract_block_dumper.v1.endpoints`, for a project that wants it
-for its own chain reads: `EndpointPool` chooses the endpoint and keeps the cooldowns, and
-`SubstrateReader` runs reads against the async `bittensor.Client` with a deadline. Its
+for its own chain reads: `EndpointPool` chooses the endpoint and tracks transport cooldowns,
+and `SubstrateReader` runs reads against the async `bittensor.Client` with a deadline. Its
 `read_head` skips an endpoint that is behind, with a `HeadWatch` the project keeps for each
-head it reads. A project can also drive `EndpointPool` from a transport of its own, such as an
-EVM JSON-RPC provider, reporting each outcome with `succeeded` or `failed`.
+head it reads; default thresholds are exported as `MAX_HEAD_LAG_BLOCKS`, `HEAD_STALL_SECONDS`
+and `HEAD_COMPARE_INTERVAL_SECONDS`. A project can also drive `EndpointPool` from a transport
+of its own, such as an EVM JSON-RPC provider, reporting each outcome with `succeeded` or
+`failed` and passing `HeadWatch.cooldowns()` as `extra_cooldowns`.
 
 ### 4. Start Celery Workers
 In separate terminals, start Celery workers to execute tasks:
@@ -695,10 +714,34 @@ BITTENSOR_FALLBACK_ENDPOINTS = ["wss://backup-1.example:443", "wss://backup-2.ex
 ### `BLOCK_DUMPER_RPC_TIMEOUT`
 - **Type:** `float`
 - **Default:** `10.0`
-- **Description:** Seconds one chain head read of the live scheduler may take, connecting included. A read that runs out of time fails its endpoint, which then sits out a cooldown.
+- **Description:** Seconds one chain head read of the live scheduler may take, connecting included. A read that runs out of time fails its endpoint, which then sits out a cooldown. A head read that compares across endpoints gets a second window of the same length for the concurrent comparison and an optional third window for the warm primary re-read, so it can block for up to `3 * BLOCK_DUMPER_RPC_TIMEOUT` (plus refusal waits on the primary read).
 
 ```python
 BLOCK_DUMPER_RPC_TIMEOUT = 10.0
+```
+
+---
+
+### `BLOCK_DUMPER_MAX_ENDPOINT_LAG_BLOCKS`
+- **Type:** `int | None`
+- **Default:** `10`
+- **Valid Range:** Any non-negative integer, or `None`
+- **Description:** How many blocks an endpoint's head may trail a previously seen head or another endpoint's head in a comparison before it is skipped as `behind` for that head. Set to `None` to disable lag checks and use `SubstrateReader.read` directly (for example when workers read only `BITTENSOR_NETWORK` and must not trail a backup chosen by the scheduler).
+
+```python
+BLOCK_DUMPER_MAX_ENDPOINT_LAG_BLOCKS = 10
+```
+
+---
+
+### `BLOCK_DUMPER_HEAD_STALL_SECONDS`
+- **Type:** `int | float`
+- **Default:** `36.0` (or `3 * max(dumper.block_time_seconds)` when a `BlockDumper` is registered)
+- **Valid Range:** Any finite positive number of seconds
+- **Description:** How long an endpoint's head may stay at the same block before the live scheduler compares it against the other eligible endpoints out of cooldown.
+
+```python
+BLOCK_DUMPER_HEAD_STALL_SECONDS = 36.0
 ```
 
 ---

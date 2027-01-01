@@ -1,3 +1,4 @@
+import math
 import time
 from typing import Protocol, cast
 
@@ -6,13 +7,15 @@ from django.conf import settings
 
 import abstract_block_dumper._internal.dal.django_dal as abd_dal
 from abstract_block_dumper._internal.dal.db_connections import close_stale_connections
+from abstract_block_dumper._internal.dal.dumper_registry import dumper_registry
 from abstract_block_dumper._internal.dal.memory_registry import RegistryItem
-from abstract_block_dumper._internal.numeric import is_positive_number
+from abstract_block_dumper._internal.numeric import is_non_negative_integer, is_positive_number
 from abstract_block_dumper._internal.providers.bittensor_client import (
     DEFAULT_READ_TIMEOUT_SECONDS,
     BittensorConnectionClient,
     bittensor_connection_client_factory,
 )
+from abstract_block_dumper._internal.providers.head_watch import HEAD_STALL_SECONDS, MAX_HEAD_LAG_BLOCKS
 from abstract_block_dumper._internal.services.block_processor import BaseBlockProcessor, block_processor_factory
 from abstract_block_dumper._internal.services.block_source import BlockSource
 from abstract_block_dumper._internal.services.metrics import (
@@ -33,6 +36,7 @@ from abstract_block_dumper._internal.services.recovery_settings import (
 from abstract_block_dumper._internal.services.window_backfiller import WindowBackfiller
 
 logger = structlog.get_logger(__name__)
+_UNSET = object()
 
 
 class BlockStateResolver(Protocol):
@@ -146,12 +150,12 @@ class TaskScheduler:
             return True
 
         try:
-            self.last_processed_blocks[block_source] = self.state_resolver.get_starting_block(
-                block_source, registry_items
-            )
+            starting_block = self.state_resolver.get_starting_block(block_source, registry_items)
         except Exception:
             logger.exception("Error resolving starting block", block_source=block_source.name)
             return False
+        self.last_processed_blocks[block_source] = starting_block
+        self.bittensor_client.seed_head(starting_block, finalized=block_source.finalized)
         return True
 
     def _poll_block_source(self, block_source: BlockSource, registry_items: list[RegistryItem]) -> None:
@@ -160,8 +164,9 @@ class TaskScheduler:
 
         Failures stay inside the head that caused them: a head whose read or processing
         raises loses only its own turn, so an unhealthy one (eg. one whose blocks fail to
-        process) cannot starve the heads that are still healthy. A read that stalls blocks this
-        thread, and every head with it, for at most `BLOCK_DUMPER_RPC_TIMEOUT`.
+        process) cannot starve the heads that are still healthy. A read that stalls or compares
+        across endpoints blocks this thread, and every head with it, for at most
+        `3 * BLOCK_DUMPER_RPC_TIMEOUT` (plus refusal waits on the primary read).
         """
         if not self._ensure_starting_block(block_source, registry_items):
             return
@@ -334,7 +339,26 @@ def task_scheduler_factory(network: str | None = None) -> TaskScheduler:
     if not is_positive_number(read_timeout):
         msg = "BLOCK_DUMPER_RPC_TIMEOUT must be a positive number of seconds"
         raise ValueError(msg)
-    bittensor_client = bittensor_connection_client_factory(network, fallback_endpoints, read_timeout)
+    max_lag_blocks = getattr(settings, "BLOCK_DUMPER_MAX_ENDPOINT_LAG_BLOCKS", MAX_HEAD_LAG_BLOCKS)
+    if max_lag_blocks is not None and not is_non_negative_integer(max_lag_blocks):
+        msg = "BLOCK_DUMPER_MAX_ENDPOINT_LAG_BLOCKS must be a non-negative integer or None"
+        raise ValueError(msg)
+    stall_setting = getattr(settings, "BLOCK_DUMPER_HEAD_STALL_SECONDS", _UNSET)
+    if stall_setting is not _UNSET:
+        if not is_positive_number(stall_setting) or not math.isfinite(cast(float, stall_setting)):
+            msg = "BLOCK_DUMPER_HEAD_STALL_SECONDS must be a finite positive number of seconds"
+            raise ValueError(msg)
+        stall_seconds = cast(float, stall_setting)
+    else:
+        dumpers = dumper_registry.dumpers()
+        stall_seconds = 3.0 * max(d.block_time_seconds for d in dumpers) if dumpers else HEAD_STALL_SECONDS
+    bittensor_client = bittensor_connection_client_factory(
+        network,
+        fallback_endpoints,
+        read_timeout,
+        max_lag_blocks=max_lag_blocks,
+        stall_seconds=stall_seconds,
+    )
     state_resolver = DefaultBlockStateResolver(bittensor_client=bittensor_client)
     block_processor = block_processor_factory()
     stale_task_timeout, stale_task_sweep_interval, stale_task_batch_size = stale_task_settings()
