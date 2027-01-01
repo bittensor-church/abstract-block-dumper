@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final
@@ -48,6 +48,9 @@ class EndpointFailure(StrEnum):
     ERROR_ANSWER = "error_answer"
     """The endpoint answered with an error a read that a working endpoint always answers, such as a head read."""
 
+    BEHIND = "behind"
+    """The endpoint answered a head read with a head behind the one another endpoint of its pool answered."""
+
 
 @dataclass(frozen=True)
 class Endpoint:
@@ -79,10 +82,12 @@ class EndpointPool:
     The endpoints of one chain, main first, each skipped for a cooldown after it fails.
 
     A failure skips the endpoint for `first_cooldown` seconds, doubled with each further failure
-    in a row up to `max_cooldown`, and never for less than the `Retry-After` of a refusal. A read
-    that succeeds ends the endpoint's cooldown and its run of failures. Reads go to the first
-    endpoint out of cooldown, so they return to the main endpoint once its cooldown is over, and
-    when every endpoint is in cooldown, to the one whose cooldown ends first.
+    in a row up to `max_cooldown`, and never for less than the `Retry-After` of a refusal. Per-head
+    lag cooldowns are kept in `HeadWatch` and passed via `extra_cooldowns` to `attempt_order` and
+    `ready_endpoints`, while this pool tracks transport health. A read that succeeds ends the
+    endpoint's cooldown and its run of failures. Reads go to the first endpoint out of cooldown,
+    so they return to the main endpoint once its cooldown is over, and when every endpoint is in
+    cooldown, to the one whose cooldown ends first.
 
     The pool only chooses: callers open connections, run reads and report every outcome with
     `succeeded` or `failed`. Thread-safe.
@@ -95,7 +100,7 @@ class EndpointPool:
         *,
         first_cooldown: float = FIRST_COOLDOWN_SECONDS,
         max_cooldown: float = MAX_COOLDOWN_SECONDS,
-        monotonic: Callable[[], float] = time.monotonic,
+        monotonic: Callable[[], float] | None = None,
     ) -> None:
         """
         Build a pool of `urls`, the first one being the main endpoint and the rest its backups in order.
@@ -113,36 +118,77 @@ class EndpointPool:
         )
         self._first_cooldown = first_cooldown
         self._max_cooldown = max_cooldown
-        self._monotonic = monotonic
+        self._monotonic = (lambda: time.monotonic()) if monotonic is None else monotonic
         self._lock = threading.Lock()
         self._health = {endpoint: _Health() for endpoint in self.endpoints}
-        self._serving: Endpoint | None = None
+        self._serving: dict[object, Endpoint] = {}
 
-    def attempt_order(self) -> list[Endpoint]:
+    @property
+    def monotonic(self) -> Callable[[], float]:
+        return self._monotonic
+
+    @property
+    def first_cooldown(self) -> float:
+        return self._first_cooldown
+
+    @property
+    def max_cooldown(self) -> float:
+        return self._max_cooldown
+
+    def attempt_order(self, *, extra_cooldowns: Mapping[Endpoint, float] | None = None) -> list[Endpoint]:
         """
         Endpoints in the order a read tries them.
 
         Those out of cooldown come first, by position, then the rest by the end of their cooldown.
+        `extra_cooldowns` supplies additional per-endpoint cooldown deadlines (for example from a
+        `HeadWatch`) that are combined with the pool's own cooldowns via `max`.
         """
+        extra = extra_cooldowns or {}
         with self._lock:
             now = self._monotonic()
-            ready = [endpoint for endpoint in self.endpoints if self._health[endpoint].cooldown_until <= now]
+            deadlines = {
+                endpoint: max(self._health[endpoint].cooldown_until, extra.get(endpoint, -math.inf))
+                for endpoint in self.endpoints
+            }
+            ready = [endpoint for endpoint in self.endpoints if deadlines[endpoint] <= now]
             cooling = sorted(
-                (endpoint for endpoint in self.endpoints if self._health[endpoint].cooldown_until > now),
-                key=lambda endpoint: self._health[endpoint].cooldown_until,
+                (endpoint for endpoint in self.endpoints if deadlines[endpoint] > now),
+                key=lambda endpoint: deadlines[endpoint],
             )
             return ready + cooling
+
+    def ready_endpoints(self, *, extra_cooldowns: Mapping[Endpoint, float] | None = None) -> list[Endpoint]:
+        """Endpoints out of cooldown, by position, honoring any `extra_cooldowns` deadlines."""
+        extra = extra_cooldowns or {}
+        with self._lock:
+            now = self._monotonic()
+            return [
+                endpoint
+                for endpoint in self.endpoints
+                if max(self._health[endpoint].cooldown_until, extra.get(endpoint, -math.inf)) <= now
+            ]
 
     def connect_delay(self, endpoint: Endpoint) -> float:
         """Seconds to wait before a new connection to `endpoint` because it refused this source, or 0."""
         with self._lock:
             return max(0.0, self._health[endpoint].connect_not_before - self._monotonic())
 
-    def succeeded(self, endpoint: Endpoint) -> None:
+    def consecutive_failures(self, endpoint: Endpoint) -> int:
+        """Number of transport failures `endpoint` has suffered in a row."""
+        with self._lock:
+            return self._health[endpoint].failures_in_a_row
+
+    def clear_failures(self, endpoint: Endpoint) -> None:
+        """Reset `endpoint`'s transport failure streak and cooldown without counting a served read."""
+        with self._lock:
+            self._health[endpoint] = _Health()
+
+    def succeeded(self, endpoint: Endpoint, *, stream: object = None) -> None:
         """Record a read `endpoint` finished: it leaves its cooldown and starts a new run of failures."""
         with self._lock:
             self._health[endpoint] = _Health()
-            previous, self._serving = self._serving, endpoint
+            previous = self._serving.get(stream)
+            self._serving[stream] = endpoint
         increment_endpoint_reads(self.name, endpoint.role)
         if endpoint == previous or (previous is None and endpoint == self.endpoints[0]):
             return

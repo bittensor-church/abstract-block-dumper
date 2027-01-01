@@ -172,7 +172,7 @@ if PROMETHEUS_AVAILABLE:
     ENDPOINT_FAILURES = Counter(  # type: ignore
         "block_dumper_chain_endpoint_failures_total",
         "Chain reads an endpoint of an endpoint pool failed, each starting a cooldown of the endpoint",
-        # failure: 'timeout', 'refused' or 'connection'.
+        # failure: 'timeout', 'refused', 'connection', 'error_answer' or 'behind'.
         ["pool", "endpoint", "failure"],
     )
 
