@@ -23,7 +23,8 @@ class FakeChain:
     An endpoint in `unreachable` fails to connect, one in `refusing` refuses this source with the
     `Retry-After` it maps to, and one in `silent` connects but never answers a read. One in
     `rejecting_reconnects` fails reads as the SDK does once a proxy rejects its reconnects with
-    HTTP 503, one in `erring` answers every read with a JSON-RPC internal error, and one in `heads`
+    HTTP 503, one in `erring` answers every read with a JSON-RPC internal error, one in
+    `erring_genesis` answers only the request for its genesis hash with that error, and one in `heads`
     has blocks only up to the head it maps to and answers that as its head: an endpoint behind the
     chain, or one ahead of the other endpoints. Its finalized head trails its head as the chain's does.
     """
@@ -37,6 +38,7 @@ class FakeChain:
     silent: set[str] = field(default_factory=set)
     rejecting_reconnects: set[str] = field(default_factory=set)
     erring: set[str] = field(default_factory=set)
+    erring_genesis: set[str] = field(default_factory=set)
     heads: dict[str, int] = field(default_factory=dict)
     finalized_heads: dict[str, int] = field(default_factory=dict)
     on_read: Callable[[str], None] | None = None
@@ -79,6 +81,8 @@ class FakeChainClient:
         return max(0, self._head - (self.chain.head - self.chain.finalized_head))
 
     async def genesis_hash(self) -> str:
+        if self.url in self.chain.erring_genesis:
+            raise _error_answer({"code": -32603, "message": "Internal error"})
         return self.chain.genesis_hashes.get(self.url, self.chain.genesis_hash)
 
     async def block_hash(self, number: int) -> str:

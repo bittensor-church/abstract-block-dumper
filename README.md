@@ -166,7 +166,7 @@ the main endpoint alone; the SDK's own public endpoints are never added.
   on their own. Each connection also verifies its chain genesis hash on first use (provisionally
   from the first backup if `main` is down at startup, then superseded when `main` connects;
   passing `chain_identity=None` skips verification), so a backup serving another chain fails as
-  `error_answer`.
+  `error_answer`. An endpoint that answers the check with an error fails as `error_answer` too.
 - **Cooldown.** 1 minute after the first failure, doubled with each further failure in a row
   up to 10 minutes, and at least the `Retry-After` of a refusal. A read the endpoint finishes
   ends its cooldown. Lag cooldowns use the same backoff on the head's `HeadWatch`, starting

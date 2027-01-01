@@ -779,6 +779,62 @@ def test_independent_watches_and_non_head_read_share_one_reader(chain, clock):
     assert _roles(reader, latest_watch) == ["main", "backup-1"]
 
 
+def test_an_endpoint_that_answers_the_chain_identity_check_with_an_error_fails_and_moves_the_read_on(chain, clock):
+    chain.erring_genesis.add(MAIN)
+    reader = _reader(chain, clock, [MAIN, BACKUP])
+
+    with structlog.testing.capture_logs() as logs:
+        assert reader.read(_head) == 1000
+
+    assert chain.reads == [BACKUP]
+    assert [(entry["endpoint"], entry["failure"]) for entry in logs if "failure" in entry] == [("main", "error_answer")]
+    assert _roles(reader) == ["backup-1", "main"]
+    assert _wait_for_closes(chain, 1) == [MAIN]
+
+
+class _SdkClientWithoutSubstrate(bittensor.Client):
+    """The SDK's client as a release that renamed its private `_substrate` would build it, served by a `FakeChain`."""
+
+    def __init__(self, chain: FakeChain, url: str) -> None:
+        self._endpoint = chain.client(url)
+
+    async def connect(self) -> bittensor.Client:
+        await self._endpoint.connect()
+        return self
+
+    async def close(self) -> None:
+        await self._endpoint.close()
+
+    async def block(self) -> int:
+        return await self._endpoint.block()
+
+
+async def _sdk_head(client: bittensor.Client) -> int:
+    return await client.block()
+
+
+def test_a_read_skips_the_chain_identity_check_when_the_sdk_client_gives_no_way_to_read_the_genesis_hash(chain, clock):
+    pool = EndpointPool("chain", [MAIN], monotonic=clock)
+    reader = SubstrateReader(
+        pool,
+        timeout=0.3,
+        client_factory=lambda url: _SdkClientWithoutSubstrate(chain, url),
+        monotonic=clock,
+        sleep=clock.sleep,
+    )
+
+    with structlog.testing.capture_logs() as logs:
+        assert reader.read(_sdk_head) == 1000
+        assert reader.read(_sdk_head) == 1000
+
+    assert chain.connections == [MAIN]
+    assert chain.reads == [MAIN, MAIN]
+    # One connection, checked once: the warning is not repeated by the second read.
+    assert [(entry["log_level"], entry["event"]) for entry in logs] == [
+        ("warning", "Chain identity check skipped: this bittensor SDK gives no way to read the genesis hash")
+    ]
+
+
 def test_wrong_genesis_hash_backup_is_rejected_when_main_is_healthy(chain, clock):
     chain.genesis_hash = "0xaaa"
     chain.genesis_hashes[BACKUP] = "0xbbb"

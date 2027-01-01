@@ -94,9 +94,14 @@ def pinned_client(url: str) -> bittensor.Client:
 
 async def client_genesis_hash(client: AsyncClient) -> str | None:
     """Return the chain's genesis hash from `client`, or None when the client exposes no way to read it."""
-    if isinstance(client, bittensor.Client):
-        return await client._substrate.block_hash(0)
-    return None
+    if not isinstance(client, bittensor.Client):
+        return None
+    # The SDK has no public read of a block hash, so a release that renames its private substrate loses the check.
+    block_hash = getattr(getattr(client, "_substrate", None), "block_hash", None)
+    if block_hash is None:
+        logger.warning("Chain identity check skipped: this bittensor SDK gives no way to read the genesis hash")
+        return None
+    return await block_hash(0)
 
 
 class SubstrateReader(Generic[C]):
@@ -122,7 +127,7 @@ class SubstrateReader(Generic[C]):
     another endpoint of the pool answers a higher one. Lag cooldowns are stored per `HeadWatch`
     and passed to the pool as `extra_cooldowns`. On first use of each connection, `chain_identity`
     (the chain genesis hash by default) is checked so a backup serving another chain fails as
-    `EndpointFaultError`.
+    `EndpointFaultError`, and so does an endpoint that answers the check with an error.
 
     The reader keeps one connection per endpoint and closes one nobody read through for
     `idle_close_seconds`. Reads run one at a time; the deadline starts once a read's turn comes.
@@ -270,7 +275,11 @@ class SubstrateReader(Generic[C]):
                 return read
 
         async def checked(client: C) -> T:
-            chain_id = await chain_identity(client)
+            try:
+                chain_id = await chain_identity(client)
+            except bittensor.ChainError as error:
+                # The check is not the caller's read, so an error answer to it shows the endpoint cannot serve reads.
+                raise EndpointFaultError(str(error)) from error
             if not session.usable:
                 return await read(client)
             # Only acquire `_chain_id_lock` here — never `self._lock` from inside a session loop.
