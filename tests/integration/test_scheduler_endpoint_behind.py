@@ -1,6 +1,7 @@
 from unittest.mock import patch
 
 import pytest
+from celery import Celery
 from django.test import override_settings
 from freezegun import freeze_time
 
@@ -169,7 +170,8 @@ def test_setting_max_lag_blocks_to_none_disables_lag_checks_but_keeps_transport_
 
 
 @pytest.mark.django_db
-def test_default_stall_threshold_scales_with_block_dumper_block_time(chain, celery_test_app) -> None:
+def test_default_stall_threshold_is_three_times_the_longest_block_dumper_block_time(chain, celery_test_app) -> None:
+    BlockDumper(celery_app=Celery("fast_app"), block_time_seconds=10)
     BlockDumper(celery_app=celery_test_app, block_time_seconds=60)
     block_task(finalized=True)(task_at_the_finalized_head_of_a_pool)
     chain.head = 1050

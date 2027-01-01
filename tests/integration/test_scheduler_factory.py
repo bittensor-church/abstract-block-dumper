@@ -159,19 +159,6 @@ def test_factory_rejects_invalid_chain_settings(setting, value, message):
         task_scheduler_factory()
 
 
-@pytest.mark.django_db
-def test_factory_uses_three_times_longest_registered_dumper_block_time():
-    BlockDumper(Celery("fast_app"), block_time_seconds=10)
-    BlockDumper(Celery("slow_app"), block_time_seconds=45)
-
-    scheduler = task_scheduler_factory()
-
-    assert scheduler.bittensor_client._latest_watch is not None
-    assert scheduler.bittensor_client._finalized_watch is not None
-    assert scheduler.bittensor_client._latest_watch.stall_seconds == 135.0
-    assert scheduler.bittensor_client._finalized_watch.stall_seconds == 135.0
-
-
 @pytest.mark.parametrize("bad_block_time", [float("nan"), float("inf"), 0, -1])
 def test_block_dumper_rejects_non_finite_or_non_positive_block_time(bad_block_time):
     with pytest.raises(ValueError, match="block_time_seconds must be a positive number"):
